@@ -246,6 +246,7 @@ func TestLegacyCompatibility(t *testing.T) {
 }
 
 func TestLegacyServerAnswers(t *testing.T) {
+	const discovery = `{"jsonrpc":"2.0","id":1,"result":{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"legacy","version":"1"}},"resultType":"complete","cacheScope":"private","ttlMs":0}}`
 	for _, tc := range []struct {
 		name   string
 		method string
@@ -260,8 +261,12 @@ func TestLegacyServerAnswers(t *testing.T) {
 		{
 			name: "streamed discovery rejection", method: "server/discover", status: 200, legacy: true, media: "text/event-stream",
 			body: "id: 0\ndata:\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"level\":\"info\",\"data\":\"starting\"}}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"server/discover\"}}\n\n",
-			want: `{"jsonrpc":"2.0","id":1,"result":{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"legacy","version":"1"}},"resultType":"complete","cacheScope":"private","ttlMs":0}}`,
+			want: discovery,
 		},
+		{name: "plain-text discovery method not found", method: "server/discover", status: 404, media: "text/plain;charset=UTF-8", legacy: true, want: discovery, body: `{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}`},
+		{name: "discovery method not allowed", method: "server/discover", status: 405, legacy: true, want: discovery, body: `{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"method not supported"}}`},
+		{name: "missing endpoint", method: "server/discover", status: 404, media: "text/plain", body: "Not Found"},
+		{name: "method not allowed on call", status: 405, body: `{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"method not supported"}}`},
 		{name: "unknown tool", status: 400, body: `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Unknown tool: profile"}}`},
 		{name: "discovery authentication", method: "server/discover", status: 401, body: `{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"method not found"}}`},
 		{

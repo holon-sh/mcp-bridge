@@ -48,7 +48,17 @@ func (t legacyFallback) RoundTrip(r *http.Request) (*http.Response, error) {
 	media, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	method := r.Header.Get(HeaderMethod)
 	stream := method == MethodDiscover && response.StatusCode == http.StatusOK && media == "text/event-stream"
-	if !stream && response.StatusCode != http.StatusBadRequest && (response.StatusCode != http.StatusOK || media != "application/json") {
+	switch response.StatusCode {
+	case http.StatusOK:
+		if !stream && media != "application/json" {
+			return response, nil
+		}
+	case http.StatusNotFound, http.StatusMethodNotAllowed:
+		if method != MethodDiscover {
+			return response, nil
+		}
+	case http.StatusBadRequest:
+	default:
 		return response, nil
 	}
 	originalBody := response.Body
@@ -75,7 +85,7 @@ func (t legacyFallback) RoundTrip(r *http.Request) (*http.Response, error) {
 			return t.legacy(r, request)
 		}
 	}
-	if reply == nil || stream {
+	if reply == nil || stream || response.StatusCode >= http.StatusNotFound {
 		return response, nil
 	}
 	if result := translate.Result(reply.Result); result != nil {
@@ -104,7 +114,8 @@ func legacyAnswer(method string, status int, reply *jsonrpc.Response) bool {
 		code = wire.Code
 	}
 	return status == http.StatusBadRequest && ErrorStatus(code) != http.StatusBadRequest ||
-		code == mcp.CodeUnsupportedProtocolVersion || method == MethodDiscover && code == jsonrpc.CodeMethodNotFound
+		(status == http.StatusBadRequest || status == http.StatusOK) && code == mcp.CodeUnsupportedProtocolVersion ||
+		method == MethodDiscover && code == jsonrpc.CodeMethodNotFound
 }
 
 func (t legacyFallback) legacy(r *http.Request, request *jsonrpc.Request) (*http.Response, error) {
