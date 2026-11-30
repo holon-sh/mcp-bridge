@@ -48,7 +48,17 @@ func (t legacyFallback) RoundTrip(r *http.Request) (*http.Response, error) {
 	media, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	method := r.Header.Get(HeaderMethod)
 	stream := method == MethodDiscover && response.StatusCode == http.StatusOK && media == "text/event-stream"
-	if !stream && response.StatusCode != http.StatusBadRequest && (response.StatusCode != http.StatusOK || media != "application/json") {
+	switch response.StatusCode {
+	case http.StatusOK:
+		if !stream && media != "application/json" {
+			return response, nil
+		}
+	case http.StatusNotFound, http.StatusMethodNotAllowed:
+		if method != MethodDiscover {
+			return response, nil
+		}
+	case http.StatusBadRequest:
+	default:
 		return response, nil
 	}
 	originalBody := response.Body
