@@ -85,7 +85,7 @@ func (t legacyFallback) RoundTrip(r *http.Request) (*http.Response, error) {
 			return t.legacy(r, request)
 		}
 	}
-	if reply == nil || stream || response.StatusCode >= http.StatusNotFound {
+	if reply == nil || stream {
 		return response, nil
 	}
 	if result := translate.Result(reply.Result); result != nil {
@@ -114,8 +114,7 @@ func legacyAnswer(method string, status int, reply *jsonrpc.Response) bool {
 		code = wire.Code
 	}
 	return status == http.StatusBadRequest && ErrorStatus(code) != http.StatusBadRequest ||
-		(status == http.StatusBadRequest || status == http.StatusOK) && code == mcp.CodeUnsupportedProtocolVersion ||
-		method == MethodDiscover && code == jsonrpc.CodeMethodNotFound
+		code == mcp.CodeUnsupportedProtocolVersion || method == MethodDiscover && code == jsonrpc.CodeMethodNotFound
 }
 
 func (t legacyFallback) legacy(r *http.Request, request *jsonrpc.Request) (*http.Response, error) {
