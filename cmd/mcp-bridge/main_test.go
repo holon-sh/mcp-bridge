@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -192,6 +194,52 @@ func TestConnectCommand(t *testing.T) {
 				t.Fatalf("diagnostics=%q requests=%d cross-origin=%t", &log, received.Load(), contacted.Load())
 			}
 		})
+	}
+}
+
+func TestConnectReusesConnections(t *testing.T) {
+	s := cliServer()
+	server := httptest.NewUnstartedServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil))
+	var connections atomic.Int64
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	server.Start()
+	defer server.Close()
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	finished := make(chan error, 1)
+	go func() { finished <- run(ctx, []string{"connect", server.URL}, inR, outW, io.Discard) }()
+	client := mcp.NewClient(&mcp.Implementation{Name: "cli-test", Version: "1"}, nil)
+	session, err := client.Connect(ctx, &mcp.IOTransport{Reader: outR, Writer: inW}, &mcp.ClientSessionOptions{ProtocolVersion: "2025-06-18"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	const callers, calls = 32, 40
+	var wg sync.WaitGroup
+	for range callers {
+		wg.Go(func() {
+			for range calls {
+				if _, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "inspect", Arguments: map[string]any{}}); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	session.Close()
+	if err := <-finished; err != nil {
+		t.Fatal(err)
+	}
+	// About a connection a caller. Without reuse, about a third of the calls open one.
+	if opened := connections.Load(); opened > 4*callers {
+		t.Fatalf("%d calls from %d callers opened %d connections", callers*calls, callers, opened)
 	}
 }
 
