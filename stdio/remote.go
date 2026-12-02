@@ -94,7 +94,6 @@ func (r *remoteConnection) deliver(msg jsonrpc.Message, err error) {
 func (r *remoteConnection) read() {
 	for {
 		msg, err := r.Connection.Read(r.ctx)
-		var cancel context.CancelFunc
 		if response, ok := msg.(*jsonrpc.Response); ok {
 			r.mu.Lock()
 			query := r.queries[response.ID]
@@ -103,7 +102,6 @@ func (r *remoteConnection) read() {
 				query <- response
 				continue
 			}
-			cancel = r.calls[response.ID]
 			delete(r.calls, response.ID)
 			initialize := response.ID == r.initialize
 			if initialize {
@@ -127,9 +125,6 @@ func (r *remoteConnection) read() {
 			}
 		}
 		r.deliver(msg, err)
-		if cancel != nil {
-			cancel()
-		}
 		if err != nil {
 			return
 		}
@@ -219,7 +214,7 @@ func (r *remoteConnection) Write(ctx context.Context, msg jsonrpc.Message) error
 		r.mu.Unlock()
 		return errors.New("MCP request limit exceeded")
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	r.calls[req.ID] = cancel
 	r.writes.Add(1)
 	r.mu.Unlock()
