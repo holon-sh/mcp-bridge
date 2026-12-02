@@ -55,7 +55,6 @@ type call struct {
 	progress  json.RawMessage
 	messages  chan delivery
 	completed bool
-	listen    bool
 }
 
 type delivery struct {
@@ -134,9 +133,21 @@ func (b *currentBridge) watchTools() {
 		}
 		again := b.watch(ctx, c)
 		b.finish(c, true)
+		b.listenEnded()
 		if !again {
 			return
 		}
+	}
+}
+
+// listenEnded records that a subscriptions/listen ended, which may end the
+// bridge's own subscription: it stops trusting it, and watchTools listens again.
+func (b *currentBridge) listenEnded() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.unwatch != nil {
+		b.tools.SetSubscribed(false)
+		b.unwatch()
 	}
 }
 
@@ -236,7 +247,7 @@ var traceContextKeys = []string{"traceparent", "tracestate", "baggage"}
 // serves, or nil for the bridge's own requests.
 func (b *currentBridge) begin(ctx context.Context, request proxy.Request, header http.Header) (*call, error) {
 	req, params, meta := request.Message, request.Params, request.Meta
-	c := &call{id: rand.Text(), original: req.ID, progress: meta["progressToken"], messages: make(chan delivery, 8), listen: req.Method == "subscriptions/listen"}
+	c := &call{id: rand.Text(), original: req.ID, progress: meta["progressToken"], messages: make(chan delivery, 8)}
 	if c.progress != nil {
 		meta["progressToken"], _ = json.Marshal(c.id)
 		params["_meta"], _ = json.Marshal(meta)
@@ -280,11 +291,6 @@ func (b *currentBridge) begin(ctx context.Context, request proxy.Request, header
 func (b *currentBridge) finish(c *call, cancel bool) {
 	b.mu.Lock()
 	cancel = cancel && !c.completed
-	// The end of any listen may end the bridge's subscription; see watchTools.
-	if c.listen && b.unwatch != nil {
-		b.tools.SetSubscribed(false)
-		b.unwatch()
-	}
 	delete(b.pending, c.id)
 	for {
 		select {

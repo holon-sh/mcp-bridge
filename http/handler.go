@@ -83,6 +83,9 @@ func (b *currentBridge) serveHTTP(w http.ResponseWriter, r *http.Request, msg js
 		WriteError(w, 503, req.ID, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: err.Error()})
 		return
 	}
+	if req.Method == "subscriptions/listen" {
+		defer b.listenEnded()
+	}
 	defer b.finish(c, true)
 	streaming := false
 	startStream := func() error {

@@ -203,7 +203,7 @@ type ToolHeaders struct {
 	generation uint64
 	subscribed bool
 	schemas    map[string]json.RawMessage // input schemas by tool name; nil when none are kept
-	until      time.Time                  // zero to keep the schemas until the tools change
+	until      time.Time                  // when the schemas expire, unless subscribed
 }
 
 // Validate checks call as [ValidateArgumentHeaders] does, sending tools/list
@@ -253,7 +253,7 @@ func (t *ToolHeaders) SetSubscribed(subscribed bool) {
 func (t *ToolHeaders) kept() map[string]json.RawMessage {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if !t.until.IsZero() && !time.Now().Before(t.until) {
+	if !t.subscribed && !time.Now().Before(t.until) {
 		return nil
 	}
 	return t.schemas
@@ -285,10 +285,7 @@ func (t *ToolHeaders) list(ctx context.Context, call Request, request func(conte
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.generation == generation && hints.CacheScope != "private" && (subscribed || hints.TTLMs > 0) {
-		t.schemas, t.until = schemas, time.Time{}
-		if !subscribed {
-			t.until = time.Now().Add(time.Duration(hints.TTLMs) * time.Millisecond)
-		}
+		t.schemas, t.until = schemas, time.Now().Add(time.Duration(hints.TTLMs)*time.Millisecond)
 	}
 	return schemas, nil
 }
