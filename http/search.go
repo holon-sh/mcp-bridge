@@ -71,7 +71,6 @@ type search struct {
 	cached atomic.Pointer[catalog]
 }
 
-// catalog is next's tools, and until when they may be used without reading them again.
 type catalog struct {
 	tools []listedTool
 	until time.Time
@@ -106,14 +105,12 @@ type callInput struct {
 	Arguments json.RawMessage `json:"arguments,omitempty"`
 }
 
-// server answers r's tools/list, search or describe, reading next's tools with r's headers.
 func (s *search) server(r *http.Request) *mcp.Server {
 	server := mcp.NewServer(translate.Bridge, &mcp.ServerOptions{SupportedProtocolVersions: []string{proxy.CurrentVersion}, SchemaCache: schemas})
 	mcp.AddTool(server, &searchTool, func(ctx context.Context, request *mcp.CallToolRequest, input searchInput) (*mcp.CallToolResult, searchOutput, error) {
 		tools, err := s.list(r, request.Params.Meta)
 		return nil, searchOutput{best(tools, input.Query)}, err
 	})
-	// The output is untyped so that the definitions pass through as next listed them.
 	mcp.AddTool(server, &describeTool, func(ctx context.Context, request *mcp.CallToolRequest, input describeInput) (*mcp.CallToolResult, any, error) {
 		tools, err := s.list(r, request.Params.Meta)
 		if err != nil {
@@ -174,7 +171,6 @@ func (s *search) send(request *http.Request) (json.RawMessage, error) {
 	return reply.Result, nil
 }
 
-// list is next's tools, read with r's headers and meta unless the last ones read are still fresh.
 func (s *search) list(r *http.Request, meta any) ([]listedTool, error) {
 	if cached := s.cached.Load(); cached != nil && time.Now().Before(cached.until) {
 		return cached.tools, nil
@@ -214,8 +210,6 @@ func named(tools []listedTool, name string) (listedTool, error) {
 	return tools[i], nil
 }
 
-// best is the tools whose name, title or description contains every word of query: those whose name and title hold
-// more of the words first, and then those whose name and title are shorter, which are the more specific.
 func best(tools []listedTool, query string) []match {
 	type scored struct {
 		match

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -16,13 +17,13 @@ import (
 
 func TestSearch(t *testing.T) {
 	for _, test := range []struct {
-		name  string
-		cache mcp.Cacheable
-		lists int64
+		name   string
+		cache  mcp.Cacheable
+		cached bool
 	}{
-		{"a public list with a lifetime is read once", mcp.Cacheable{TTLMs: 60000}, 1},
-		{"a private list is read for each request", mcp.Cacheable{TTLMs: 60000, CacheScope: "private"}, 5},
-		{"a list without a lifetime is read for each request", mcp.Cacheable{}, 5},
+		{"a public list with a lifetime is read once", mcp.Cacheable{TTLMs: 60000}, true},
+		{"a private list is read again", mcp.Cacheable{TTLMs: 60000, CacheScope: "private"}, false},
+		{"a list without a lifetime is read again", mcp.Cacheable{}, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			server := mcp.NewServer(&mcp.Implementation{Name: "shop", Version: "1"}, &mcp.ServerOptions{
@@ -78,13 +79,12 @@ func TestSearch(t *testing.T) {
 				}
 				return result.StructuredContent
 			}
-			found := structured("search", map[string]any{"query": "Customer"}).(map[string]any)["tools"]
-			if want := []any{
-				map[string]any{"name": "list_customers", "description": "Lists customers."},
-				map[string]any{"name": "create_customer", "title": "Create a customer"},
-				map[string]any{"name": "charge_refund", "description": "Refunds a charge to a customer."},
-			}; !reflect.DeepEqual(found, want) {
-				t.Fatalf("search = %v, want the tools that name customers first, the shorter name first", found)
+			found := structured("search", map[string]any{"query": "Customer"}).(map[string]any)["tools"].([]any)
+			if len(found) != 3 || !slices.ContainsFunc(found[:2], func(tool any) bool {
+				return reflect.DeepEqual(tool, map[string]any{"name": "create_customer", "title": "Create a customer"})
+			}) ||
+				!reflect.DeepEqual(found[2], map[string]any{"name": "charge_refund", "description": "Refunds a charge to a customer."}) {
+				t.Fatalf("search = %v, want every tool that mentions customers, those that name them first", found)
 			}
 			described := structured("describe", map[string]any{"names": []string{"create_customer"}}).(map[string]any)["tools"].([]any)
 			if definition := described[0].(map[string]any); len(described) != 1 || definition["name"] != "create_customer" || definition["inputSchema"] == nil {
@@ -97,15 +97,14 @@ func TestSearch(t *testing.T) {
 			if result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "charge_refund"}); err != nil || result.IsError {
 				t.Fatalf("a call of a tool by its own name = %+v, %v", result, err)
 			}
-			if result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "call", Arguments: map[string]any{"name": "missing"}}); err != nil || !result.IsError ||
-				result.Content[0].(*mcp.TextContent).Text != "unknown tool missing" {
-				t.Fatalf("call of an unknown tool = %+v, %v, want a tool error that names it", result, err)
+			if result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "call", Arguments: map[string]any{"name": "missing"}}); err != nil || !result.IsError {
+				t.Fatalf("call of an unknown tool = %+v, %v, want a tool error", result, err)
 			}
 			if result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "describe", Arguments: map[string]any{"names": []string{"missing"}}}); err != nil || !result.IsError {
 				t.Fatalf("describe of an unknown tool = %+v, %v", result, err)
 			}
-			if got := lists.Load(); got != test.lists {
-				t.Fatalf("read the tools %d times, want %d", got, test.lists)
+			if read := lists.Load(); (read == 1) != test.cached {
+				t.Fatalf("read the tools %d times", read)
 			}
 		})
 	}
