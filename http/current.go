@@ -44,15 +44,9 @@ type currentBridge struct {
 	discovery json.RawMessage
 
 	// tools keeps the process's tool listing for checking argument headers.
-	// While watching, the bridge holds its own subscriptions/listen stream for
-	// tool list changes; see watchTools.
-	tools    proxy.ToolHeaders
-	watching bool
-	// listenEnds counts the subscriptions/listen calls that have ended, and
-	// draining holds those the bridge cancelled until the process answers them.
-	listenEnds int
-	draining   map[string]*time.Timer
-	listenWake chan struct{}
+	// unwatch ends the bridge's own listen for its changes; see watchTools.
+	tools   proxy.ToolHeaders
+	unwatch context.CancelFunc
 }
 
 type call struct {
@@ -74,7 +68,7 @@ func startCurrent(ctx context.Context, cmd *exec.Cmd, pinned bool) (*currentBrid
 	if err != nil {
 		return nil, err
 	}
-	b := &currentBridge{conn: conn, pinned: pinned, log: conn.log, pending: map[string]*call{}, stopping: make(chan struct{}), done: make(chan struct{}), draining: map[string]*time.Timer{}, listenWake: make(chan struct{}, 1)}
+	b := &currentBridge{conn: conn, pinned: pinned, log: conn.log, pending: map[string]*call{}, stopping: make(chan struct{}), done: make(chan struct{})}
 	go b.read()
 	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -93,9 +87,6 @@ func startCurrent(ctx context.Context, cmd *exec.Cmd, pinned bool) (*currentBrid
 			err = proxy.UnsupportedVersion(ProtocolVersion, discovered.SupportedVersions)
 		}
 		if err == nil && listsChanges(discovered.Capabilities) {
-			b.mu.Lock()
-			b.watching = true
-			b.mu.Unlock()
 			go b.watchTools()
 		}
 	}
@@ -111,30 +102,29 @@ func listsChanges(capabilities *mcp.ServerCapabilities) bool {
 	return capabilities != nil && capabilities.Tools != nil && capabilities.Tools.ListChanged
 }
 
-// drainTimeout is how long the bridge waits for the process to answer a
-// subscriptions/listen it cancelled. Go SDK servers answer at once; others may
-// never answer a cancelled request.
-const drainTimeout = 5 * time.Second
-
 // watchTools keeps a subscriptions/listen stream open for the process's tool
 // list changes, so that b.tools can keep a listing until the list changes.
 //
 // Go SDK servers hold one such subscription per connection, and the bridge's
-// clients share its connection: a later listen replaces the subscription, its
-// end removes it, and before SDK v1.9.0 the end of any listen removes them all.
-// So the bridge trusts its own listen only until any listen ends. Then it
-// cancels its listen and, once the process has answered every listen the
-// bridge cancelled, listens again.
+// clients share its connection: a later listen replaces the subscription, and
+// the end of a listen can remove it. So the end of any listen ends the
+// bridge's trust in its own, and it listens again. If the process still drops
+// the new one, as a Go SDK v1.8.0 server can when it handles the old one's end
+// late, b.tools rejects every header that does not match its argument anyway:
+// until another listen ends, it could only accept a call that lacks a header
+// the tool has newly declared.
 func (b *currentBridge) watchTools() {
 	params, _ := json.Marshal(&mcp.SubscriptionsListenParams{Meta: clientMeta(), Notifications: &mcp.NotificationSubscriptions{ToolsListChanged: true}})
-	for b.drained() {
+	for {
+		ctx, cancel := context.WithCancel(context.Background())
 		b.mu.Lock()
-		ends := b.listenEnds
+		b.unwatch = cancel
 		b.mu.Unlock()
 		request := proxy.Request{Message: &jsonrpc.Request{Method: "subscriptions/listen"}}
 		_ = json.Unmarshal(params, &request.Params)
-		c, err := b.begin(context.Background(), request, nil)
+		c, err := b.begin(ctx, request, nil)
 		if err != nil {
+			cancel()
 			select {
 			case <-time.After(time.Second):
 				continue
@@ -142,7 +132,7 @@ func (b *currentBridge) watchTools() {
 				return
 			}
 		}
-		again := b.watch(c, ends)
+		again := b.watch(ctx, c)
 		b.finish(c, true)
 		if !again {
 			return
@@ -150,84 +140,31 @@ func (b *currentBridge) watchTools() {
 	}
 }
 
-// watch reads c, the bridge's own listen, until a listen ends after ends were
-// counted, and reports whether to listen again. It reports false if the
+// watch reads c, the bridge's own listen, and reports whether to listen
+// again: true once another listen ends, which cancels ctx, and false if the
 // process ends c or declines tool list changes.
-func (b *currentBridge) watch(c *call, ends int) bool {
+func (b *currentBridge) watch(ctx context.Context, c *call) bool {
 	for {
-		select {
-		case d := <-c.messages:
-			b.mu.Lock()
-			b.queued -= d.size
-			b.mu.Unlock()
-			message, ok := d.message.(*jsonrpc.Request)
-			if !ok {
-				return false
-			}
-			if message.Method == "notifications/subscriptions/acknowledged" {
-				var acknowledged mcp.SubscriptionsAcknowledgedParams
-				if json.Unmarshal(message.Params, &acknowledged) != nil || !acknowledged.Notifications.ToolsListChanged {
-					return false
-				}
-				b.mu.Lock()
-				if b.listenEnds == ends {
-					b.tools.SetSubscribed(true)
-				}
-				b.mu.Unlock()
-			}
-		case <-b.listenWake:
-		case <-b.stopping:
+		message, err := b.receive(ctx, c)
+		if err != nil {
+			return ctx.Err() != nil
+		}
+		request, ok := message.(*jsonrpc.Request)
+		if !ok {
+			return false
+		}
+		if request.Method != "notifications/subscriptions/acknowledged" {
+			continue
+		}
+		var acknowledged mcp.SubscriptionsAcknowledgedParams
+		if json.Unmarshal(request.Params, &acknowledged) != nil || !acknowledged.Notifications.ToolsListChanged {
 			return false
 		}
 		b.mu.Lock()
-		ended := b.listenEnds != ends
+		if ctx.Err() == nil {
+			b.tools.SetSubscribed(true)
+		}
 		b.mu.Unlock()
-		if ended {
-			return true
-		}
-	}
-}
-
-// drained waits until the process has answered, or drainTimeout has passed
-// for, every listen the bridge cancelled. It reports false if the bridge stops.
-func (b *currentBridge) drained() bool {
-	for {
-		b.mu.Lock()
-		draining := len(b.draining)
-		b.mu.Unlock()
-		if draining == 0 {
-			return true
-		}
-		select {
-		case <-b.listenWake:
-		case <-b.stopping:
-			return false
-		}
-	}
-}
-
-// complete records that the process answered or cancelled c. b.mu must be held.
-func (b *currentBridge) complete(c *call) {
-	if c.listen && !c.completed {
-		b.listenEnded()
-	}
-	c.completed = true
-}
-
-// listenEnded records the end of a subscriptions/listen, which may end the
-// bridge's subscription. b.mu must be held.
-func (b *currentBridge) listenEnded() {
-	b.listenEnds++
-	if b.watching {
-		b.tools.SetSubscribed(false)
-	}
-	b.wakeListen()
-}
-
-func (b *currentBridge) wakeListen() {
-	select {
-	case b.listenWake <- struct{}{}:
-	default:
 	}
 }
 
@@ -343,17 +280,10 @@ func (b *currentBridge) begin(ctx context.Context, request proxy.Request, header
 func (b *currentBridge) finish(c *call, cancel bool) {
 	b.mu.Lock()
 	cancel = cancel && !c.completed
-	if c.listen && !c.completed {
-		b.listenEnded()
-		if cancel {
-			id := c.id
-			b.draining[id] = time.AfterFunc(drainTimeout, func() {
-				b.mu.Lock()
-				delete(b.draining, id)
-				b.mu.Unlock()
-				b.wakeListen()
-			})
-		}
+	// The end of any listen may end the bridge's subscription; see watchTools.
+	if c.listen && b.unwatch != nil {
+		b.tools.SetSubscribed(false)
+		b.unwatch()
 	}
 	delete(b.pending, c.id)
 	for {
@@ -430,12 +360,7 @@ func (b *currentBridge) route(msg jsonrpc.Message) {
 		c = b.pending[id]
 		if c != nil {
 			message.ID = c.original
-			b.complete(c)
-		} else if timer := b.draining[id]; timer != nil {
-			timer.Stop()
-			delete(b.draining, id)
-			b.wakeListen()
-			return
+			c.completed = true
 		}
 		if result := translate.Result(message.Result); result != nil {
 			message.Result = result
@@ -459,7 +384,7 @@ func (b *currentBridge) route(msg jsonrpc.Message) {
 			c = b.pending[id]
 			if c != nil {
 				params["requestId"], _ = json.Marshal(c.original.Raw())
-				b.complete(c)
+				c.completed = true
 			}
 		default:
 			_ = json.Unmarshal(meta[mcp.MetaKeySubscriptionID], &id)

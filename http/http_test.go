@@ -642,7 +642,25 @@ func fixtureServer(versions ...string) *mcp.Server {
 		UnsubscribeHandler:        func(_ context.Context, _ *mcp.UnsubscribeRequest) error { return nil },
 	}
 	server := mcp.NewServer(&mcp.Implementation{Name: "fixture", Version: "1"}, options)
-	mcp.AddTool(server, &mcp.Tool{Name: "echo", Meta: mcp.Meta{"ui": map[string]any{"resourceUri": "ui://fixture"}}, InputSchema: map[string]any{"type": "object", "properties": map[string]any{"value": map[string]any{"type": "string", "x-mcp-header": "Value"}}, "required": []string{"value"}}}, func(ctx context.Context, req *mcp.CallToolRequest, input struct {
+	// Echo reports the tools/list requests the fixture has served, and the
+	// listens it holds whose _meta has "test/listen".
+	var lists, listens atomic.Int64
+	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			switch {
+			case method == "tools/list":
+				lists.Add(1)
+			case method == "subscriptions/listen" && req.GetParams().GetMeta()["test/listen"] != nil:
+				listens.Add(1)
+				defer listens.Add(-1)
+			}
+			return next(ctx, method, req)
+		}
+	})
+	echo := func(header string) *mcp.Tool {
+		return &mcp.Tool{Name: "echo", Meta: mcp.Meta{"ui": map[string]any{"resourceUri": "ui://fixture"}}, InputSchema: map[string]any{"type": "object", "properties": map[string]any{"value": map[string]any{"type": "string", "x-mcp-header": header}}, "required": []string{"value"}}}
+	}
+	answer := func(ctx context.Context, req *mcp.CallToolRequest, input struct {
 		Value string `json:"value"`
 	}) (*mcp.CallToolResult, any, error) {
 		if token := req.Params.GetProgressToken(); token != nil {
@@ -652,7 +670,14 @@ func fixtureServer(versions ...string) *mcp.Server {
 		if init := req.Session.InitializeParams(); init != nil {
 			caps = init.Capabilities
 		}
-		return nil, map[string]any{"value": input.Value, "pid": os.Getpid(), "caps": caps, "meta": req.Params.Meta}, nil
+		return nil, map[string]any{"value": input.Value, "pid": os.Getpid(), "caps": caps, "meta": req.Params.Meta, "lists": lists.Load(), "listens": listens.Load()}, nil
+	}
+	mcp.AddTool(server, echo("Value"), answer)
+	mcp.AddTool(server, &mcp.Tool{Name: "rename"}, func(_ context.Context, _ *mcp.CallToolRequest, input struct {
+		Header string `json:"header"`
+	}) (*mcp.CallToolResult, any, error) {
+		mcp.AddTool(server, echo(input.Header), answer)
+		return nil, map[string]any{}, nil
 	})
 	mcp.AddTool(server, &mcp.Tool{Name: "slow"}, func(ctx context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
 		if token := req.Params.GetProgressToken(); token != nil {
@@ -736,7 +761,7 @@ func exercise(t *testing.T, session *mcp.ClientSession, legacy, translated bool,
 		tools = append(tools, tool.Name)
 	}
 	slices.Sort(tools)
-	if !slices.Equal(tools, []string{"ask", "crash", "echo", "notify", "slow", "wait-cancel"}) {
+	if !slices.Equal(tools, []string{"ask", "crash", "echo", "notify", "rename", "slow", "wait-cancel"}) {
 		t.Fatalf("forwarded tools: %v", tools)
 	}
 	meta := mcp.Meta{"progressToken": "caller-token"}
@@ -1299,151 +1324,14 @@ func TestProtocolHeaderErrors(t *testing.T) {
 	}
 }
 
-// TestToolsProcess is a Go SDK server whose region tool takes an argument
-// header once annotate names one. Its tools answer how many tools/list
-// requests it has served and how many subscriptions/listen it holds.
-// MCP_TOOLS_FIXTURE=legacy rejects server/discover, so the bridge initializes
-// it as a 2025 server.
-func TestToolsProcess(t *testing.T) {
-	fixture := os.Getenv("MCP_TOOLS_FIXTURE")
-	if fixture == "" {
-		return
-	}
-	server := mcp.NewServer(&mcp.Implementation{Name: "tools", Version: "1"}, nil)
-	var lists, listens atomic.Int64
-	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
-		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			switch {
-			case method == "tools/list":
-				lists.Add(1)
-			case method == "subscriptions/listen":
-				listens.Add(1)
-				defer listens.Add(-1)
-			case method == "server/discover" && fixture == "legacy":
-				return nil, &jsonrpc.Error{Code: jsonrpc.CodeMethodNotFound, Message: "unknown method"}
-			}
-			return next(ctx, method, req)
-		}
-	})
-	region := func(header string) *mcp.Tool {
-		property := map[string]any{"type": "string"}
-		if header != "" {
-			property["x-mcp-header"] = header
-		}
-		return &mcp.Tool{Name: "region", InputSchema: map[string]any{"type": "object", "properties": map[string]any{"region": property}}}
-	}
-	answer := func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprint(lists.Load(), " ", listens.Load())}}}, nil
-	}
-	server.AddTool(region(""), answer)
-	server.AddTool(&mcp.Tool{Name: "lists", InputSchema: map[string]any{"type": "object"}}, answer)
-	mcp.AddTool(server, &mcp.Tool{Name: "annotate"}, func(_ context.Context, _ *mcp.CallToolRequest, input struct {
-		Header string `json:"header"`
-	}) (*mcp.CallToolResult, any, error) {
-		server.AddTool(region(input.Header), answer)
-		return nil, map[string]any{}, nil
-	})
-	if err := server.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
-		os.Exit(1)
-	}
-	os.Exit(0)
-}
-
-// TestListenProcess serves the tools of TestToolsProcess as a server that
-// holds one subscription to tool list changes, which a later listen replaces
-// and the end of any listen drops, as Go SDK v1.8.0 servers do. It ends a
-// cancelled listen only when it next handles a request, and after registering
-// that request if it is a listen.
-func TestListenProcess(t *testing.T) {
-	if os.Getenv("MCP_TOOLS_FIXTURE") == "" {
-		return
-	}
-	conn, _ := (&mcp.StdioTransport{}).Connect(context.Background())
-	write := func(id jsonrpc.ID, method string, value any) {
-		raw, _ := json.Marshal(value)
-		if method == "" {
-			_ = conn.Write(context.Background(), &jsonrpc.Response{ID: id, Result: raw})
-		} else {
-			_ = conn.Write(context.Background(), &jsonrpc.Request{Method: method, Params: raw})
-		}
-	}
-	var subscriber jsonrpc.ID
-	listens := map[jsonrpc.ID]bool{}
-	var ending []jsonrpc.ID
-	header, lists := "", 0
-	for {
-		message, err := conn.Read(context.Background())
-		if err != nil {
-			os.Exit(0)
-		}
-		req := message.(*jsonrpc.Request)
-		var params struct {
-			Name      string
-			Arguments struct{ Header string }
-			RequestID any
-		}
-		_ = json.Unmarshal(req.Params, &params)
-		if !req.IsCall() {
-			if id, _ := jsonrpc.MakeID(params.RequestID); req.Method == "notifications/cancelled" && listens[id] {
-				ending = append(ending, id)
-			}
-			continue
-		}
-		if req.Method == "subscriptions/listen" {
-			subscriber, listens[req.ID] = req.ID, true
-			write(jsonrpc.ID{}, "notifications/subscriptions/acknowledged", map[string]any{"notifications": map[string]any{"toolsListChanged": true}, "_meta": map[string]any{mcp.MetaKeySubscriptionID: req.ID.Raw()}})
-		}
-		for _, id := range ending {
-			subscriber = jsonrpc.ID{}
-			delete(listens, id)
-			write(id, "", map[string]any{"resultType": "complete"})
-		}
-		ending = nil
-		result := map[string]any{"resultType": "complete", "content": []any{}}
-		switch {
-		case req.Method == "subscriptions/listen":
-			continue
-		case req.Method == "server/discover":
-			result["supportedVersions"] = []string{ProtocolVersion}
-			result["capabilities"] = map[string]any{"tools": map[string]any{"listChanged": true}}
-		case req.Method == "tools/list":
-			lists++
-			region := map[string]any{"type": "string"}
-			if header != "" {
-				region["x-mcp-header"] = header
-			}
-			object := map[string]any{"type": "object"}
-			result["tools"] = []any{
-				map[string]any{"name": "region", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"region": region}}},
-				map[string]any{"name": "lists", "inputSchema": object},
-				map[string]any{"name": "annotate", "inputSchema": object},
-			}
-		case params.Name == "lists":
-			result["content"] = []any{map[string]any{"type": "text", "text": fmt.Sprint(lists, " ", len(listens))}}
-		case params.Name == "annotate":
-			header = params.Arguments.Header
-			if subscriber.IsValid() {
-				write(jsonrpc.ID{}, "notifications/tools/list_changed", map[string]any{"_meta": map[string]any{mcp.MetaKeySubscriptionID: subscriber.Raw()}})
-			}
-		}
-		write(req.ID, "", result)
-	}
-}
-
 func TestToolListingKept(t *testing.T) {
-	for _, test := range []struct {
-		fixture, process string
-		listens          int
-	}{
-		{"current", "TestToolsProcess", 1},
-		{"legacy", "TestToolsProcess", 0},
-		{"one subscription", "TestListenProcess", 1},
-	} {
-		t.Run(test.fixture, func(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprint("legacy=", legacy), func(t *testing.T) {
 			b, err := Start(t.Context(), func() *exec.Cmd {
-				cmd := exec.Command(os.Args[0], "-test.run=^"+test.process+"$")
-				cmd.Env = append(os.Environ(), "MCP_TOOLS_FIXTURE="+test.fixture)
-				cmd.Stderr = os.Stderr
+				cmd := commandFactory()
+				if legacy {
+					cmd.Env = append(cmd.Env, fmt.Sprint("MCP_PROXY_DISCOVERY_ERROR=", jsonrpc.CodeMethodNotFound))
+				}
 				return cmd
 			}, Options{ProtocolVersion: ProtocolVersion})
 			if err != nil {
@@ -1451,9 +1339,7 @@ func TestToolListingKept(t *testing.T) {
 			}
 			server := httptest.NewServer(b)
 			t.Cleanup(func() { _ = b.Close(); server.Close() })
-			// call returns the HTTP status of a call, and the process's tool
-			// listings and listens when the call reaches it.
-			call := func(name string, arguments map[string]any, headers http.Header) (status, lists, listens int) {
+			call := func(name string, arguments map[string]any, headers http.Header) (status int, echoed map[string]any) {
 				t.Helper()
 				req := testutil.Request(t, "tools/call", map[string]any{"name": name, "arguments": arguments})
 				req.URL.Host = strings.TrimPrefix(server.URL, "http://")
@@ -1464,21 +1350,21 @@ func TestToolListingKept(t *testing.T) {
 				}
 				defer res.Body.Close()
 				var body struct {
-					Result struct {
-						Content []struct{ Text string }
-					}
+					Result struct{ StructuredContent map[string]any }
 				}
 				_ = json.NewDecoder(res.Body).Decode(&body)
-				if len(body.Result.Content) == 1 {
-					_, _ = fmt.Sscan(body.Result.Content[0].Text, &lists, &listens)
-				}
-				return res.StatusCode, lists, listens
+				return res.StatusCode, body.Result.StructuredContent
 			}
-			// kept reports whether a call used the listing of the call before it.
-			kept := func() bool {
-				_, before, _ := call("lists", nil, nil)
-				_, after, _ := call("lists", nil, nil)
-				return before == after
+			hello := map[string]any{"value": "hello"}
+			echo := func(header, value string) int {
+				status, _ := call("echo", hello, http.Header{"Mcp-Param-" + header: {value}})
+				return status
+			}
+			// kept reports whether a call used the tool listing of the call before it.
+			kept := func(header string) bool {
+				_, before := call("echo", hello, http.Header{"Mcp-Param-" + header: {"hello"}})
+				_, after := call("echo", hello, http.Header{"Mcp-Param-" + header: {"hello"}})
+				return before["lists"] == after["lists"]
 			}
 			eventually := func(condition func() bool) {
 				t.Helper()
@@ -1488,55 +1374,39 @@ func TestToolListingKept(t *testing.T) {
 					}
 				}
 			}
-			eu := map[string]any{"region": "eu"}
-			eventually(kept)
-			_, before, _ := call("lists", nil, nil)
-			for range 10 {
-				if status, _, _ := call("region", eu, nil); status != http.StatusOK {
-					t.Fatalf("HTTP %d", status)
-				}
-			}
-			if _, after, _ := call("lists", nil, nil); after != before {
-				t.Fatalf("%d tool listings for 10 calls", after-before)
+			eventually(func() bool { return kept("Value") })
+			if echo("Value", "other") != http.StatusBadRequest {
+				t.Fatal("a header that does not match its argument was accepted")
 			}
 
 			// A Go SDK server holds one subscription to tool list changes a
 			// connection, so a client's listen replaces the bridge's, and its
 			// end leaves the bridge none.
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			listen := testutil.Request(t, "subscriptions/listen", map[string]any{"notifications": map[string]any{"toolsListChanged": true}}).WithContext(ctx)
+			defer cancel()
+			listen := testutil.Request(t, "subscriptions/listen", map[string]any{"notifications": map[string]any{"toolsListChanged": true}, "_meta": map[string]any{"test/listen": true}}).WithContext(ctx)
 			listen.URL.Host = strings.TrimPrefix(server.URL, "http://")
 			res, err := server.Client().Do(listen)
 			if err != nil {
 				t.Fatal(err)
 			}
 			for reader := bufio.NewReader(res.Body); ; {
-				line, err := reader.ReadString('\n')
-				if err != nil || strings.HasPrefix(line, "data:") {
+				if line, err := reader.ReadString('\n'); err != nil || strings.HasPrefix(line, "data:") {
 					break
 				}
 			}
 			res.Body.Close()
-			cancel()
 			eventually(func() bool {
-				_, _, listens := call("lists", nil, nil)
-				return listens == test.listens && kept()
+				_, echoed := call("echo", hello, http.Header{"Mcp-Param-Value": {"hello"}})
+				return echoed["listens"] == float64(0) && kept("Value")
 			})
 
-			call("annotate", map[string]any{"header": "Region"}, nil)
-			eventually(func() bool {
-				status, _, _ := call("region", eu, nil)
-				return status == http.StatusBadRequest
-			})
-			for _, test := range []struct {
-				region string
-				status int
-			}{{"eu", http.StatusOK}, {"us", http.StatusBadRequest}} {
-				if status, _, _ := call("region", eu, http.Header{"Mcp-Param-Region": {test.region}}); status != test.status {
-					t.Fatalf("Mcp-Param-Region %s: HTTP %d, want %d", test.region, status, test.status)
-				}
+			call("rename", map[string]any{"header": "Renamed"}, nil)
+			eventually(func() bool { return echo("Value", "hello") == http.StatusBadRequest })
+			if echo("Renamed", "hello") != http.StatusOK || echo("Renamed", "other") != http.StatusBadRequest {
+				t.Fatal("the renamed header was not checked")
 			}
-			eventually(kept)
+			eventually(func() bool { return kept("Renamed") })
 		})
 	}
 }

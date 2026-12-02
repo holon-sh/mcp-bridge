@@ -176,28 +176,21 @@ func (s *search) list(r *http.Request, meta any) ([]listedTool, error) {
 		return cached.tools, nil
 	}
 	params, _ := json.Marshal(map[string]any{"_meta": meta})
-	ttl, public := time.Duration(1<<63-1), true
-	var tools []listedTool
-	for page, err := range proxy.Pages[json.RawMessage](r.Context(), proxy.MethodListTools, "tools", params, func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
-		result, err := s.send(currentRequest(ctx, r, &jsonrpc.Request{ID: id, Method: method, Params: params}))
-		var cacheable mcp.Cacheable
-		_ = json.Unmarshal(result, &cacheable)
-		ttl, public = min(ttl, time.Duration(cacheable.TTLMs)*time.Millisecond), public && cacheable.CacheScope != "private"
-		return result, err
-	}) {
-		if err != nil {
+	definitions, hints, err := proxy.ListTools(r.Context(), params, func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
+		return s.send(currentRequest(ctx, r, &jsonrpc.Request{ID: id, Method: method, Params: params}))
+	})
+	if err != nil {
+		return nil, err
+	}
+	tools := make([]listedTool, len(definitions))
+	for i, definition := range definitions {
+		tools[i].definition = definition
+		if err := json.Unmarshal(definition, &tools[i]); err != nil {
 			return nil, err
 		}
-		for _, definition := range page {
-			tool := listedTool{definition: definition}
-			if err := json.Unmarshal(definition, &tool); err != nil {
-				return nil, err
-			}
-			tools = append(tools, tool)
-		}
 	}
-	if public {
-		s.cached.Store(&catalog{tools, time.Now().Add(ttl)})
+	if hints.CacheScope != "private" {
+		s.cached.Store(&catalog{tools, time.Now().Add(time.Duration(hints.TTLMs) * time.Millisecond)})
 	}
 	return tools, nil
 }

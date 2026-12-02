@@ -231,12 +231,13 @@ func TestHeaderEncoding(t *testing.T) {
 	}
 }
 
-// catalog serves a tools/list of one tool a page and counts its listings.
+// catalog is an upstream server with a tools/list of one tool a page. It
+// counts its listings and calls changed when it serves the last page of one.
 type catalog struct {
-	tools    []map[string]any
-	hints    map[string]any
-	lists    int
-	onListed func()
+	tools   []map[string]any
+	hints   map[string]any
+	lists   int
+	changed func()
 }
 
 func (c *catalog) request(_ context.Context, _ string, params json.RawMessage) (json.RawMessage, error) {
@@ -248,19 +249,17 @@ func (c *catalog) request(_ context.Context, _ string, params json.RawMessage) (
 	if page == 0 {
 		c.lists++
 	}
-	result := maps.Clone(c.hints)
-	if result == nil {
-		result = map[string]any{}
-	}
-	result["tools"] = c.tools[page : page+1]
+	result := map[string]any{"tools": c.tools[page : page+1]}
+	maps.Copy(result, c.hints)
 	if page+1 < len(c.tools) {
 		result["nextCursor"] = strconv.Itoa(page + 1)
-	} else if c.onListed != nil {
-		c.onListed()
+	} else if c.changed != nil {
+		c.changed()
 	}
 	return json.Marshal(result)
 }
 
+// regionTool is a tool whose options.region argument is carried in header, if any.
 func regionTool(name, header string) map[string]any {
 	region := map[string]any{"type": "string"}
 	if header != "" {
@@ -270,81 +269,98 @@ func regionTool(name, header string) map[string]any {
 }
 
 func TestToolHeaders(t *testing.T) {
-	matching, mismatched := http.Header{"Mcp-Param-Region": {"eu"}}, http.Header{"Mcp-Param-Region": {"us"}}
-	setup := func(subscribed bool, hints map[string]any) (*proxy.ToolHeaders, *catalog, func(tool string, headers http.Header, lists int, rejected bool)) {
+	eu, us := http.Header{"Mcp-Param-Region": {"eu"}}, http.Header{"Mcp-Param-Region": {"us"}}
+	setup := func(t *testing.T, subscribed bool, hints map[string]any) (*proxy.ToolHeaders, *catalog, func(tool string, headers http.Header) bool) {
 		tools := &proxy.ToolHeaders{}
 		tools.SetSubscribed(subscribed)
 		upstream := &catalog{tools: []map[string]any{regionTool("echo", ""), regionTool("region", "Region")}, hints: hints}
-		return tools, upstream, func(tool string, headers http.Header, lists int, rejected bool) {
+		// accepted validates a call of tool with region eu, and reports
+		// whether it was accepted rather than rejected for its headers.
+		accepted := func(tool string, headers http.Header) bool {
 			t.Helper()
 			call := proxy.Request{Message: &jsonrpc.Request{Method: "tools/call"}, Name: tool, Params: map[string]json.RawMessage{"arguments": json.RawMessage(`{"options":{"region":"eu"}}`)}}
 			err := tools.Validate(t.Context(), headers, call, upstream.request)
 			var wire *jsonrpc.Error
-			if mismatch := errors.As(err, &wire) && wire.Code == mcp.CodeHeaderMismatch; mismatch != rejected || !mismatch && err != nil {
-				t.Fatalf("%s with %v: %v, want rejected %t", tool, headers, err, rejected)
+			if err != nil && (!errors.As(err, &wire) || wire.Code != mcp.CodeHeaderMismatch) {
+				t.Fatalf("%s with %v: %v", tool, headers, err)
 			}
-			if upstream.lists != lists {
-				t.Fatalf("%s with %v: %d listings, want %d", tool, headers, upstream.lists, lists)
-			}
+			return err == nil
 		}
+		return tools, upstream, accepted
 	}
 	t.Run("kept while subscribed", func(t *testing.T) {
-		tools, _, check := setup(true, nil)
-		check("region", matching, 1, false)
-		check("region", matching, 1, false)
-		check("echo", nil, 1, false)
+		tools, upstream, accepted := setup(t, true, nil)
+		for range 3 {
+			if !accepted("region", eu) || !accepted("echo", nil) {
+				t.Fatal("matching headers rejected")
+			}
+		}
+		if upstream.lists != 1 {
+			t.Fatalf("%d listings, want 1", upstream.lists)
+		}
+		if accepted("region", us) || accepted("region", nil) {
+			t.Fatal("a header that does not match its argument was accepted")
+		}
 		tools.Changed()
-		check("region", matching, 2, false)
+		upstream.lists = 0
+		accepted("region", eu)
+		accepted("region", eu)
+		if upstream.lists != 1 {
+			t.Fatalf("%d listings after a change, want 1", upstream.lists)
+		}
 		tools.SetSubscribed(false)
-		check("region", matching, 3, false)
-		check("region", matching, 4, false)
+		accepted("region", eu)
+		accepted("region", eu)
+		if upstream.lists != 3 {
+			t.Fatalf("%d listings unsubscribed, want 3", upstream.lists)
+		}
 	})
-	t.Run("mismatch lists again", func(t *testing.T) {
-		_, upstream, check := setup(true, nil)
-		check("region", matching, 1, false)
-		check("region", mismatched, 2, true)
-		check("region", nil, 3, true)
-		// The server dropped the header without a list change notification.
-		upstream.tools[1] = regionTool("region", "")
-		check("region", nil, 4, false)
-		check("region", nil, 4, false)
+	t.Run("out of date", func(t *testing.T) {
+		_, upstream, accepted := setup(t, true, nil)
+		accepted("region", eu)
+		// The server changes its tools without notifying.
+		upstream.tools = []map[string]any{regionTool("echo", "Region"), regionTool("region", ""), regionTool("zone", "Zone")}
+		if accepted("echo", us) {
+			t.Fatal("a header that does not match its argument was accepted")
+		}
+		if !accepted("region", nil) {
+			t.Fatal("a call without a header the tool no longer declares was rejected")
+		}
+		if accepted("zone", nil) || !accepted("zone", http.Header{"Mcp-Param-Zone": {"eu"}}) {
+			t.Fatal("a new tool's header was not checked")
+		}
 	})
-	t.Run("new tool lists again", func(t *testing.T) {
-		_, upstream, check := setup(true, nil)
-		check("region", matching, 1, false)
-		upstream.tools = append(upstream.tools, regionTool("zone", "Zone"))
-		check("zone", matching, 2, true)
-		check("zone", http.Header{"Mcp-Param-Zone": {"eu"}}, 2, false)
-		check("unlisted", nil, 3, false)
-		check("unlisted", nil, 4, false)
-	})
-	t.Run("change during listing", func(t *testing.T) {
-		tools, upstream, check := setup(true, nil)
-		upstream.onListed = tools.Changed
-		check("region", matching, 1, false)
-		upstream.onListed = nil
-		check("region", matching, 2, false)
-		check("region", matching, 2, false)
+	t.Run("changed while listing", func(t *testing.T) {
+		tools, upstream, accepted := setup(t, true, nil)
+		upstream.changed = tools.Changed
+		accepted("region", eu)
+		upstream.changed = nil
+		accepted("region", eu)
+		accepted("region", eu)
+		if upstream.lists != 2 {
+			t.Fatalf("%d listings, want 2", upstream.lists)
+		}
 	})
 	for _, test := range []struct {
 		name       string
 		subscribed bool
 		hints      map[string]any
-		kept       bool
+		lists      int
 	}{
-		{"unsubscribed without ttl", false, nil, false},
-		{"unsubscribed with ttl", false, map[string]any{"ttlMs": 60000, "cacheScope": "public"}, true},
-		{"private", true, map[string]any{"ttlMs": 60000, "cacheScope": "private"}, false},
+		{"unsubscribed", false, nil, 3},
+		{"unsubscribed with ttl", false, map[string]any{"ttlMs": 60000, "cacheScope": "public"}, 1},
+		{"private", true, map[string]any{"ttlMs": 60000, "cacheScope": "private"}, 3},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, _, check := setup(test.subscribed, test.hints)
-			check("region", matching, 1, false)
-			lists := 2
-			if test.kept {
-				lists = 1
+			_, upstream, accepted := setup(t, test.subscribed, test.hints)
+			for range 3 {
+				if !accepted("region", eu) {
+					t.Fatal("matching header rejected")
+				}
 			}
-			check("region", matching, lists, false)
-			check("region", mismatched, lists+1, true)
+			if upstream.lists != test.lists {
+				t.Fatalf("%d listings, want %d", upstream.lists, test.lists)
+			}
 		})
 	}
 }
