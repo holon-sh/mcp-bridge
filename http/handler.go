@@ -74,7 +74,7 @@ func (b *currentBridge) serveHTTP(w http.ResponseWriter, r *http.Request, msg js
 	lookup := func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
 		return b.request(ctx, method, params, r.Header)
 	}
-	if err := proxy.ValidateArgumentHeaders(r.Context(), r.Header, call, lookup); err != nil {
+	if err := b.tools.Validate(r.Context(), r.Header, call, lookup); err != nil {
 		writeHeaderError(w, req.ID, err)
 		return
 	}
@@ -82,6 +82,9 @@ func (b *currentBridge) serveHTTP(w http.ResponseWriter, r *http.Request, msg js
 	if err != nil {
 		WriteError(w, 503, req.ID, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: err.Error()})
 		return
+	}
+	if req.Method == "subscriptions/listen" {
+		defer b.listenEnded()
 	}
 	defer b.finish(c, true)
 	streaming := false

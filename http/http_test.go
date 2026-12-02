@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,7 +18,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/holon-sh/mcp-bridge/internal/testutil"
 	mcpbridge "github.com/holon-sh/mcp-bridge/stdio"
@@ -639,7 +642,25 @@ func fixtureServer(versions ...string) *mcp.Server {
 		UnsubscribeHandler:        func(_ context.Context, _ *mcp.UnsubscribeRequest) error { return nil },
 	}
 	server := mcp.NewServer(&mcp.Implementation{Name: "fixture", Version: "1"}, options)
-	mcp.AddTool(server, &mcp.Tool{Name: "echo", Meta: mcp.Meta{"ui": map[string]any{"resourceUri": "ui://fixture"}}, InputSchema: map[string]any{"type": "object", "properties": map[string]any{"value": map[string]any{"type": "string", "x-mcp-header": "Value"}}, "required": []string{"value"}}}, func(ctx context.Context, req *mcp.CallToolRequest, input struct {
+	// Echo reports the tools/list requests the fixture has served, and the
+	// listens it holds whose _meta has "test/listen".
+	var lists, listens atomic.Int64
+	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			switch {
+			case method == "tools/list":
+				lists.Add(1)
+			case method == "subscriptions/listen" && req.GetParams().GetMeta()["test/listen"] != nil:
+				listens.Add(1)
+				defer listens.Add(-1)
+			}
+			return next(ctx, method, req)
+		}
+	})
+	echo := func(header string) *mcp.Tool {
+		return &mcp.Tool{Name: "echo", Meta: mcp.Meta{"ui": map[string]any{"resourceUri": "ui://fixture"}}, InputSchema: map[string]any{"type": "object", "properties": map[string]any{"value": map[string]any{"type": "string", "x-mcp-header": header}}, "required": []string{"value"}}}
+	}
+	answer := func(ctx context.Context, req *mcp.CallToolRequest, input struct {
 		Value string `json:"value"`
 	}) (*mcp.CallToolResult, any, error) {
 		if token := req.Params.GetProgressToken(); token != nil {
@@ -649,7 +670,14 @@ func fixtureServer(versions ...string) *mcp.Server {
 		if init := req.Session.InitializeParams(); init != nil {
 			caps = init.Capabilities
 		}
-		return nil, map[string]any{"value": input.Value, "pid": os.Getpid(), "caps": caps, "meta": req.Params.Meta}, nil
+		return nil, map[string]any{"value": input.Value, "pid": os.Getpid(), "caps": caps, "meta": req.Params.Meta, "lists": lists.Load(), "listens": listens.Load()}, nil
+	}
+	mcp.AddTool(server, echo("Value"), answer)
+	mcp.AddTool(server, &mcp.Tool{Name: "rename"}, func(_ context.Context, _ *mcp.CallToolRequest, input struct {
+		Header string `json:"header"`
+	}) (*mcp.CallToolResult, any, error) {
+		mcp.AddTool(server, echo(input.Header), answer)
+		return nil, map[string]any{}, nil
 	})
 	mcp.AddTool(server, &mcp.Tool{Name: "slow"}, func(ctx context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
 		if token := req.Params.GetProgressToken(); token != nil {
@@ -733,7 +761,7 @@ func exercise(t *testing.T, session *mcp.ClientSession, legacy, translated bool,
 		tools = append(tools, tool.Name)
 	}
 	slices.Sort(tools)
-	if !slices.Equal(tools, []string{"ask", "crash", "echo", "notify", "slow", "wait-cancel"}) {
+	if !slices.Equal(tools, []string{"ask", "crash", "echo", "notify", "rename", "slow", "wait-cancel"}) {
 		t.Fatalf("forwarded tools: %v", tools)
 	}
 	meta := mcp.Meta{"progressToken": "caller-token"}
@@ -1292,6 +1320,93 @@ func TestProtocolHeaderErrors(t *testing.T) {
 					check(body.Error)
 				})
 			}
+		})
+	}
+}
+
+func TestToolListingKept(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprint("legacy=", legacy), func(t *testing.T) {
+			b, err := Start(t.Context(), func() *exec.Cmd {
+				cmd := commandFactory()
+				if legacy {
+					cmd.Env = append(cmd.Env, fmt.Sprint("MCP_PROXY_DISCOVERY_ERROR=", jsonrpc.CodeMethodNotFound))
+				}
+				return cmd
+			}, Options{ProtocolVersion: ProtocolVersion})
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewServer(b)
+			t.Cleanup(func() { _ = b.Close(); server.Close() })
+			call := func(name string, arguments map[string]any, headers http.Header) (status int, echoed map[string]any) {
+				t.Helper()
+				req := testutil.Request(t, "tools/call", map[string]any{"name": name, "arguments": arguments})
+				req.URL.Host = strings.TrimPrefix(server.URL, "http://")
+				maps.Copy(req.Header, headers)
+				res, err := server.Client().Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer res.Body.Close()
+				var body struct {
+					Result struct{ StructuredContent map[string]any }
+				}
+				_ = json.NewDecoder(res.Body).Decode(&body)
+				return res.StatusCode, body.Result.StructuredContent
+			}
+			hello := map[string]any{"value": "hello"}
+			echo := func(header, value string) int {
+				status, _ := call("echo", hello, http.Header{"Mcp-Param-" + header: {value}})
+				return status
+			}
+			// kept reports whether a call used the tool listing of the call before it.
+			kept := func(header string) bool {
+				_, before := call("echo", hello, http.Header{"Mcp-Param-" + header: {"hello"}})
+				_, after := call("echo", hello, http.Header{"Mcp-Param-" + header: {"hello"}})
+				return before["lists"] == after["lists"]
+			}
+			eventually := func(condition func() bool) {
+				t.Helper()
+				for deadline := time.Now().Add(10 * time.Second); !condition(); time.Sleep(10 * time.Millisecond) {
+					if time.Now().After(deadline) {
+						t.Fatal("timed out")
+					}
+				}
+			}
+			eventually(func() bool { return kept("Value") })
+			if echo("Value", "other") != http.StatusBadRequest {
+				t.Fatal("a header that does not match its argument was accepted")
+			}
+
+			// A Go SDK server holds one subscription to tool list changes a
+			// connection, so a client's listen replaces the bridge's, and its
+			// end leaves the bridge none.
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			listen := testutil.Request(t, "subscriptions/listen", map[string]any{"notifications": map[string]any{"toolsListChanged": true}, "_meta": map[string]any{"test/listen": true}}).WithContext(ctx)
+			listen.URL.Host = strings.TrimPrefix(server.URL, "http://")
+			res, err := server.Client().Do(listen)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for reader := bufio.NewReader(res.Body); ; {
+				if line, err := reader.ReadString('\n'); err != nil || strings.HasPrefix(line, "data:") {
+					break
+				}
+			}
+			res.Body.Close()
+			eventually(func() bool {
+				_, echoed := call("echo", hello, http.Header{"Mcp-Param-Value": {"hello"}})
+				return echoed["listens"] == float64(0) && kept("Value")
+			})
+
+			call("rename", map[string]any{"header": "Renamed"}, nil)
+			eventually(func() bool { return echo("Value", "hello") == http.StatusBadRequest })
+			if echo("Renamed", "hello") != http.StatusOK || echo("Renamed", "other") != http.StatusBadRequest {
+				t.Fatal("the renamed header was not checked")
+			}
+			eventually(func() bool { return kept("Renamed") })
 		})
 	}
 }

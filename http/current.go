@@ -42,6 +42,11 @@ type currentBridge struct {
 
 	// discovery answers server/discover for a process that predates it.
 	discovery json.RawMessage
+
+	// tools keeps the process's tool listing for checking argument headers.
+	// unwatch ends the bridge's own listen for its changes; see watchTools.
+	tools   proxy.ToolHeaders
+	unwatch context.CancelFunc
 }
 
 type call struct {
@@ -80,6 +85,9 @@ func startCurrent(ctx context.Context, cmd *exec.Cmd, pinned bool) (*currentBrid
 		if err == nil && !slices.Contains(discovered.SupportedVersions, ProtocolVersion) {
 			err = proxy.UnsupportedVersion(ProtocolVersion, discovered.SupportedVersions)
 		}
+		if err == nil && listsChanges(discovered.Capabilities) {
+			go b.watchTools()
+		}
 	}
 	if err != nil {
 		b.stop(err)
@@ -87,6 +95,88 @@ func startCurrent(ctx context.Context, cmd *exec.Cmd, pinned bool) (*currentBrid
 		return nil, fmt.Errorf("discover MCP server: %w", err)
 	}
 	return b, nil
+}
+
+func listsChanges(capabilities *mcp.ServerCapabilities) bool {
+	return capabilities != nil && capabilities.Tools != nil && capabilities.Tools.ListChanged
+}
+
+// watchTools keeps a subscriptions/listen stream open for the process's tool
+// list changes, so that b.tools can keep a listing until the list changes.
+//
+// Go SDK servers hold one such subscription per connection, and the bridge's
+// clients share its connection: a later listen replaces the subscription, and
+// the end of a listen can remove it. So the end of any listen ends the
+// bridge's trust in its own, and it listens again. If the process still drops
+// the new one, as a Go SDK v1.8.0 server can when it handles the old one's end
+// late, b.tools rejects every header that does not match its argument anyway:
+// until another listen ends, it could only accept a call that lacks a header
+// the tool has newly declared.
+func (b *currentBridge) watchTools() {
+	params, _ := json.Marshal(&mcp.SubscriptionsListenParams{Meta: clientMeta(), Notifications: &mcp.NotificationSubscriptions{ToolsListChanged: true}})
+	for {
+		ctx, cancel := context.WithCancel(context.Background())
+		b.mu.Lock()
+		b.unwatch = cancel
+		b.mu.Unlock()
+		request := proxy.Request{Message: &jsonrpc.Request{Method: "subscriptions/listen"}}
+		_ = json.Unmarshal(params, &request.Params)
+		c, err := b.begin(ctx, request, nil)
+		if err != nil {
+			cancel()
+			select {
+			case <-time.After(time.Second):
+				continue
+			case <-b.stopping:
+				return
+			}
+		}
+		again := b.watch(ctx, c)
+		b.finish(c, true)
+		b.listenEnded()
+		if !again {
+			return
+		}
+	}
+}
+
+// listenEnded records that a subscriptions/listen ended, which may end the
+// bridge's own subscription: it stops trusting it, and watchTools listens again.
+func (b *currentBridge) listenEnded() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.unwatch != nil {
+		b.tools.SetSubscribed(false)
+		b.unwatch()
+	}
+}
+
+// watch reads c, the bridge's own listen, and reports whether to listen
+// again: true once another listen ends, which cancels ctx, and false if the
+// process ends c or declines tool list changes.
+func (b *currentBridge) watch(ctx context.Context, c *call) bool {
+	for {
+		message, err := b.receive(ctx, c)
+		if err != nil {
+			return ctx.Err() != nil
+		}
+		request, ok := message.(*jsonrpc.Request)
+		if !ok {
+			return false
+		}
+		if request.Method != "notifications/subscriptions/acknowledged" {
+			continue
+		}
+		var acknowledged mcp.SubscriptionsAcknowledgedParams
+		if json.Unmarshal(request.Params, &acknowledged) != nil || !acknowledged.Notifications.ToolsListChanged {
+			return false
+		}
+		b.mu.Lock()
+		if ctx.Err() == nil {
+			b.tools.SetSubscribed(true)
+		}
+		b.mu.Unlock()
+	}
 }
 
 // initialize starts a legacy session with the process and records the discovery
@@ -104,6 +194,8 @@ func (b *currentBridge) initialize(ctx context.Context) error {
 	}
 	var initialized mcp.InitializeResult
 	_ = json.Unmarshal(result, &initialized)
+	// Before MCP 2026-07-28, a server that lists changes notifies every client.
+	b.tools.SetSubscribed(listsChanges(initialized.Capabilities))
 	b.discovery, _ = json.Marshal(&mcp.DiscoverResult{
 		SupportedVersions: []string{ProtocolVersion},
 		Capabilities:      translate.Capabilities(initialized.Capabilities),
@@ -309,6 +401,13 @@ func (b *currentBridge) route(msg jsonrpc.Message) {
 			}
 		}
 		message.Params, _ = json.Marshal(params)
+		// The bridge reads every tool list change, whichever listen it is for.
+		if message.Method == "notifications/tools/list_changed" {
+			b.tools.Changed()
+			if c == nil {
+				return
+			}
+		}
 	}
 	if c == nil {
 		_, _ = fmt.Fprintln(b.log, "mcp-bridge: discarded uncorrelated upstream message")
