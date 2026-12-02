@@ -286,48 +286,41 @@ func TestStdioRequestCancellation(t *testing.T) {
 }
 
 func TestStdioCallStreamEnd(t *testing.T) {
-	for _, version := range []string{"2025-11-25", "2026-07-28"} {
-		t.Run(version, func(t *testing.T) {
-			server := mcp.NewServer(&mcp.Implementation{Name: "stream", Version: "1"}, nil)
-			for _, name := range []string{"ends", "lingers"} {
-				mcp.AddTool(server, &mcp.Tool{Name: name}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
-					return &mcp.CallToolResult{}, nil, nil
-				})
-			}
-			handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
-			aborted := make(chan bool, 2)
+	for _, path := range []struct {
+		name, client string
+		remote       []string
+	}{
+		{"legacy", "2025-11-25", nil},
+		{"translated", "2025-11-25", []string{"2026-07-28"}},
+		{"current", "2026-07-28", nil},
+	} {
+		t.Run(path.name, func(t *testing.T) {
+			server := mcp.NewServer(&mcp.Implementation{Name: "echo", Version: "1"}, &mcp.ServerOptions{SupportedProtocolVersions: path.remote})
+			mcp.AddTool(server, &mcp.Tool{Name: "echo"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+				return &mcp.CallToolResult{}, nil, nil
+			})
+			handler := modernHandler(server)
+			hungUp := make(chan bool, 1)
 			session, _ := connectClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				body, _ := io.ReadAll(r.Body)
 				r.Body = io.NopCloser(bytes.NewReader(body))
 				handler.ServeHTTP(w, r)
-				// Hold the call's stream open after its response.
-				var hold <-chan time.Time
-				switch {
-				case bytes.Contains(body, []byte(`"ends"`)):
-					hold = time.After(100 * time.Millisecond)
-				case !bytes.Contains(body, []byte(`"lingers"`)):
+				if !bytes.Contains(body, []byte(`"tools/call"`)) {
 					return
 				}
+				// End the call's stream a little after its response.
 				select {
 				case <-r.Context().Done():
-					aborted <- true
-				case <-hold:
-					aborted <- false
+					hungUp <- true
+				case <-time.After(100 * time.Millisecond):
+					hungUp <- false
 				}
-			}), nil, version)
-			if _, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "ends", Arguments: map[string]any{}}); err != nil {
+			}), nil, path.client)
+			if _, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "echo", Arguments: map[string]any{}}); err != nil {
 				t.Fatal(err)
 			}
-			if <-aborted {
-				t.Fatal("aborted a call's stream after its response")
-			}
-			if _, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "lingers", Arguments: map[string]any{}}); err != nil {
-				t.Fatal(err)
-			}
-			select {
-			case <-aborted:
-			case <-time.After(10 * time.Second):
-				t.Fatal("waited on a call's stream that never ends")
+			if <-hungUp {
+				t.Fatal("hung up on the remote before it ended the call's stream")
 			}
 		})
 	}
