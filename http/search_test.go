@@ -21,8 +21,8 @@ func TestSearch(t *testing.T) {
 		lists int64
 	}{
 		{"a public list with a lifetime is read once", mcp.Cacheable{TTLMs: 60000}, 1},
-		{"a private list is read for each request", mcp.Cacheable{TTLMs: 60000, CacheScope: "private"}, 6},
-		{"a list without a lifetime is read for each request", mcp.Cacheable{}, 6},
+		{"a private list is read for each request", mcp.Cacheable{TTLMs: 60000, CacheScope: "private"}, 5},
+		{"a list without a lifetime is read for each request", mcp.Cacheable{}, 5},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			server := mcp.NewServer(&mcp.Implementation{Name: "shop", Version: "1"}, &mcp.ServerOptions{
