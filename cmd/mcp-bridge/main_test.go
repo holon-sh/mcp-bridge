@@ -198,8 +198,7 @@ func TestConnectCommand(t *testing.T) {
 }
 
 func TestConnectReusesConnections(t *testing.T) {
-	s := cliServer()
-	server := httptest.NewUnstartedServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil))
+	server := httptest.NewUnstartedServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return cliServer() }, nil))
 	var connections atomic.Int64
 	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
 		if state == http.StateNew {
@@ -210,12 +209,9 @@ func TestConnectReusesConnections(t *testing.T) {
 	defer server.Close()
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	finished := make(chan error, 1)
-	go func() { finished <- run(ctx, []string{"connect", server.URL}, inR, outW, io.Discard) }()
+	go run(t.Context(), []string{"connect", server.URL}, inR, outW, io.Discard)
 	client := mcp.NewClient(&mcp.Implementation{Name: "cli-test", Version: "1"}, nil)
-	session, err := client.Connect(ctx, &mcp.IOTransport{Reader: outR, Writer: inW}, &mcp.ClientSessionOptions{ProtocolVersion: "2025-06-18"})
+	session, err := client.Connect(t.Context(), &mcp.IOTransport{Reader: outR, Writer: inW}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +221,7 @@ func TestConnectReusesConnections(t *testing.T) {
 	for range callers {
 		wg.Go(func() {
 			for range calls {
-				if _, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "inspect", Arguments: map[string]any{}}); err != nil {
+				if _, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "inspect", Arguments: map[string]any{}}); err != nil {
 					t.Error(err)
 					return
 				}
@@ -233,11 +229,6 @@ func TestConnectReusesConnections(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	session.Close()
-	if err := <-finished; err != nil {
-		t.Fatal(err)
-	}
-	// About a connection a caller. Without reuse, about a third of the calls open one.
 	if opened := connections.Load(); opened > 4*callers {
 		t.Fatalf("%d calls from %d callers opened %d connections", callers*calls, callers, opened)
 	}

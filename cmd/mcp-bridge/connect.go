@@ -33,11 +33,9 @@ func newConnectCommand(input io.ReadCloser, output io.WriteCloser) *cobra.Comman
 				}
 				values.Add(strings.TrimSpace(name), strings.TrimSpace(content))
 			}
-			// http.DefaultTransport keeps 2 idle connections per host, so most
-			// concurrent calls would each open a connection and close it after.
 			base := http.DefaultTransport.(*http.Transport).Clone()
 			base.MaxIdleConnsPerHost = proxy.MaxRequests
-			client := &http.Client{Transport: headerTransport{base: base, headers: values}, CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			client := &http.Client{Transport: headerTransport{base, values}, CheckRedirect: func(r *http.Request, via []*http.Request) error {
 				if len(via) >= 10 {
 					return errors.New("too many remote redirects")
 				}

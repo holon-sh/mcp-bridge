@@ -15,11 +15,6 @@ import (
 // connections when forwarding ends. A local EOF or closed local output completes
 // normally. Remote disconnects, cancellation, and other transport failures return
 // errors.
-//
-// Run sends the remote up to [proxy.MaxRequests] calls at once, so an HTTP
-// remote's client should keep that many idle connections per host.
-// [http.DefaultTransport], which a nil HTTPClient uses, keeps 2, and the
-// connections of other concurrent calls close after them.
 func Run(ctx context.Context, remote, local mcp.Transport) error {
 	downstream, err := local.Connect(ctx)
 	if err != nil {
