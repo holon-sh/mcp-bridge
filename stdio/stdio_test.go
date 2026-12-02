@@ -3,13 +3,16 @@ package mcpstdio_test
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -497,4 +500,168 @@ func TestStdioDiscoveryFailures(t *testing.T) {
 			}
 		})
 	}
+}
+
+// toolRemote serves echo, a tool with tenant and region arguments, as a stateless MCP 2026-07-28 server, and records
+// the tools/list and tools/call requests the bridge sends it.
+type toolRemote struct {
+	server  *mcp.Server
+	handler http.Handler
+
+	mu          sync.Mutex
+	dropHeaders bool // drop the Mcp-Param headers of each tools/call, so the server refuses it
+	traffic     toolTraffic
+}
+
+type toolTraffic struct {
+	lists, calls int
+	headers      http.Header // the Mcp-Param headers of the last tools/call
+}
+
+func newToolRemote(options *mcp.ServerOptions, headers map[string]string) *toolRemote {
+	options.SupportedProtocolVersions = []string{"2026-07-28"}
+	r := &toolRemote{server: mcp.NewServer(&mcp.Implementation{Name: "tools", Version: "1"}, options)}
+	r.handler = modernHandler(r.server)
+	r.setEcho(headers)
+	return r
+}
+
+// setEcho adds or replaces echo, carrying each argument that headers names in the header it maps to.
+func (r *toolRemote) setEcho(headers map[string]string) {
+	properties := map[string]any{}
+	for _, name := range []string{"tenant", "region"} {
+		properties[name] = map[string]any{"type": "string"}
+		if header := headers[name]; header != "" {
+			properties[name] = map[string]any{"type": "string", "x-mcp-header": header}
+		}
+	}
+	r.server.AddTool(&mcp.Tool{Name: "echo", InputSchema: map[string]any{"type": "object", "properties": properties}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "echo"}}}, nil
+	})
+}
+
+func (r *toolRemote) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	r.mu.Lock()
+	switch req.Header.Get("Mcp-Method") {
+	case "tools/list":
+		r.traffic.lists++
+	case "tools/call":
+		r.traffic.calls++
+		r.traffic.headers = http.Header{}
+		for name, values := range req.Header {
+			if strings.HasPrefix(name, "Mcp-Param-") {
+				r.traffic.headers[name] = values
+				if r.dropHeaders {
+					req.Header.Del(name)
+				}
+			}
+		}
+	}
+	r.mu.Unlock()
+	r.handler.ServeHTTP(w, req)
+}
+
+func (r *toolRemote) seen() toolTraffic {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.traffic
+}
+
+// connectCurrent runs the bridge in front of remote and returns the stdio side of it.
+func connectCurrent(t *testing.T, remote http.Handler) mcp.Connection {
+	t.Helper()
+	server := httptest.NewServer(remote)
+	t.Cleanup(server.Close)
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	local, client := mcp.NewInMemoryTransports()
+	go func() { _ = mcpbridge.Run(ctx, &mcp.StreamableClientTransport{Endpoint: server.URL}, local) }()
+	conn, err := client.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
+// callEcho calls echo as an MCP 2026-07-28 client over conn, with a tenant and a region.
+func callEcho(t *testing.T, conn mcp.Connection) *jsonrpc.Response {
+	t.Helper()
+	params, _ := json.Marshal(map[string]any{"name": "echo", "arguments": map[string]any{"tenant": "acme", "region": "eu"}, "_meta": map[string]any{
+		mcp.MetaKeyProtocolVersion:    "2026-07-28",
+		mcp.MetaKeyClientInfo:         map[string]string{"name": "test", "version": "1"},
+		mcp.MetaKeyClientCapabilities: map[string]any{},
+	}})
+	id, _ := jsonrpc.MakeID(rand.Text())
+	if err := conn.Write(t.Context(), &jsonrpc.Request{ID: id, Method: "tools/call", Params: params}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		message, err := conn.Read(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if response, ok := message.(*jsonrpc.Response); ok && response.ID == id {
+			return response
+		}
+	}
+}
+
+func TestStdioKeepsToolListing(t *testing.T) {
+	remote := newToolRemote(&mcp.ServerOptions{}, map[string]string{"tenant": "Tenant"})
+	conn := connectCurrent(t, remote)
+	call := func() toolTraffic {
+		t.Helper()
+		if response := callEcho(t, conn); response.Error != nil {
+			t.Fatalf("call: %v", response.Error)
+		}
+		return remote.seen()
+	}
+	// The remote sets no ttlMs, so the bridge keeps a listing only once the remote acknowledges its listen.
+	deadline := time.Now().Add(10 * time.Second)
+	for before := remote.seen().lists; call().lists != before; before = remote.seen().lists {
+		if time.Now().After(deadline) {
+			t.Fatal("the bridge listed the tools for every call")
+		}
+	}
+	kept := remote.seen().lists
+	if seen := call(); seen.lists != kept || !reflect.DeepEqual(seen.headers, http.Header{"Mcp-Param-Tenant": {"acme"}}) {
+		t.Fatalf("kept listing: %+v, want %d listings", seen, kept)
+	}
+	// The remote ignores a header that echo no longer declares, so only its list change can make the bridge drop it.
+	remote.setEcho(nil)
+	for deadline := time.Now().Add(10 * time.Second); call().headers.Get("Mcp-Param-Tenant") != ""; {
+		if time.Now().After(deadline) {
+			t.Fatal("the bridge kept its listing after the tools changed")
+		}
+	}
+}
+
+func TestStdioRetriesStaleToolListing(t *testing.T) {
+	// This remote does not notify of tool changes, so the bridge keeps a listing for its ttlMs alone.
+	remote := newToolRemote(&mcp.ServerOptions{
+		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
+		SetCacheable: func(_ context.Context, _ mcp.Request, c *mcp.Cacheable) { c.TTLMs = 3_600_000 },
+	}, map[string]string{"tenant": "Tenant"})
+	conn := connectCurrent(t, remote)
+	check := func(want toolTraffic, code int64) {
+		t.Helper()
+		response := callEcho(t, conn)
+		if wire, _ := response.Error.(*jsonrpc.Error); response.Error != nil && (wire == nil || wire.Code != code) || response.Error == nil && code != 0 {
+			t.Fatalf("call: %v, want code %d", response.Error, code)
+		}
+		if seen := remote.seen(); seen.lists != want.lists || seen.calls != want.calls || !reflect.DeepEqual(seen.headers, want.headers) {
+			t.Fatalf("traffic %+v, want %+v", seen, want)
+		}
+	}
+	check(toolTraffic{lists: 1, calls: 1, headers: http.Header{"Mcp-Param-Tenant": {"acme"}}}, 0)
+	check(toolTraffic{lists: 1, calls: 2, headers: http.Header{"Mcp-Param-Tenant": {"acme"}}}, 0)
+	// The bridge learns of the new header from the remote's refusal of the old one, and sends the call again.
+	remote.setEcho(map[string]string{"tenant": "Org"})
+	check(toolTraffic{lists: 2, calls: 4, headers: http.Header{"Mcp-Param-Org": {"acme"}}}, 0)
+	// A remote that refuses the headers of a fresh listing too answers the client after one retry.
+	remote.mu.Lock()
+	remote.dropHeaders = true
+	remote.mu.Unlock()
+	check(toolTraffic{lists: 3, calls: 6, headers: http.Header{"Mcp-Param-Org": {"acme"}}}, mcp.CodeHeaderMismatch)
 }
