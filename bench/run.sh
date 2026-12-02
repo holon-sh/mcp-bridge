@@ -58,5 +58,11 @@ for _ in $(seq "${1:-3}"); do
 	measure "connect	sparfenyuk/mcp-proxy" stdio \
 		"$work/mcp-proxy-py/bin/mcp-proxy --transport streamablehttp --log-level WARNING \$BENCH_REMOTE"
 	measure "connect	punkpeye/mcp-remote" stdio "$bin/mcp-remote \$BENCH_REMOTE --transport http-only"
+	# The same, called as an MCP 2026-07-28 client, by the bridges that answer one, of a server that also serves it.
+	measure "connect-2026	none (HTTP)" '$BENCH_REMOTE' "" -current
+	measure "connect-2026	holon-sh/mcp-bridge" stdio "$work/mcp-bridge connect \$BENCH_REMOTE" -current
+	measure "connect-2026	punkpeye/mcp-remote" stdio "$bin/mcp-remote \$BENCH_REMOTE --transport http-only" -current
+	# Called as an MCP 2025-06-18 client, of a server that serves MCP 2026-07-28 alone, which only mcp-bridge translates for.
+	measure "connect-translated	holon-sh/mcp-bridge" stdio "$work/mcp-bridge connect \$BENCH_REMOTE" -current-remote
 done | tee "$work/results.tsv"
 go run ./bench/chart <"$work/results.tsv"
