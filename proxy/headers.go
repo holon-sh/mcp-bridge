@@ -186,9 +186,9 @@ func ValidateArgumentHeaders(ctx context.Context, headers http.Header, call Requ
 }
 
 // ToolHeaders checks the argument headers of calls as [ValidateArgumentHeaders]
-// does, keeping the tool listing it reads between calls when the listing's
-// [cache hints] or a subscription allow it. The zero value is ready to use, and
-// a ToolHeaders is safe for concurrent use.
+// does, or sets them as [SetHeaders] does, keeping the tool listing it reads
+// between calls when the listing's [cache hints] or a subscription allow it.
+// The zero value is ready to use, and a ToolHeaders is safe for concurrent use.
 //
 // A listing is kept if none of its pages is private: for the shortest ttlMs of
 // its pages or, if it was read while subscribed, until Changed or SetSubscribed
@@ -227,6 +227,30 @@ func (t *ToolHeaders) Validate(ctx context.Context, headers http.Header, call Re
 		return err
 	}
 	return checkArguments(headers, arguments)
+}
+
+// SetHeaders sets the request metadata headers for req as [SetHeaders] does,
+// sending tools/list requests with request only if the kept listing does not
+// name the tool. kept reports whether the argument headers came from the kept
+// listing: if the server answers them with a header mismatch, the tool's
+// schema may have changed, so call Changed and set them again.
+func (t *ToolHeaders) SetHeaders(ctx context.Context, headers http.Header, req *jsonrpc.Request, request func(context.Context, string, json.RawMessage) (json.RawMessage, error)) (kept bool, err error) {
+	err = setHeaders(headers, req, func(call Request) ([]headerArgument, error) {
+		if req.Method != MethodCallTool {
+			return nil, nil
+		}
+		schemas := t.kept()
+		if _, kept = schemas[call.Name]; !kept {
+			_ = json.Unmarshal(call.Params["_meta"], &call.Meta)
+			listed, err := t.list(ctx, call, request)
+			if err != nil {
+				return nil, err
+			}
+			schemas = listed
+		}
+		return toolArguments(schemas, call)
+	})
+	return kept, err
 }
 
 // Changed discards the kept listing. Call it when the server sends
@@ -469,19 +493,12 @@ func ParseRequest(headers http.Header, message jsonrpc.Message, expected string)
 // SetHeaders sets the [request metadata headers] for req, looking up tools/call
 // schemas with request as [ValidateArgumentHeaders] does.
 //
+// It lists the tools for every call; [ToolHeaders] keeps a listing between calls.
+//
 // [request metadata headers]: https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http#request-metadata
 func SetHeaders(ctx context.Context, headers http.Header, req *jsonrpc.Request, request func(context.Context, string, json.RawMessage) (json.RawMessage, error)) error {
-	return setHeaders(headers, req, func(call Request) ([]headerArgument, error) {
-		if req.Method != MethodCallTool {
-			return nil, nil
-		}
-		_ = json.Unmarshal(call.Params["_meta"], &call.Meta)
-		schemas, err := new(ToolHeaders).list(ctx, call, request)
-		if err != nil {
-			return nil, err
-		}
-		return toolArguments(schemas, call)
-	})
+	_, err := new(ToolHeaders).SetHeaders(ctx, headers, req, request)
+	return err
 }
 
 // SetToolHeaders sets the [request metadata headers] for req as [SetHeaders]
