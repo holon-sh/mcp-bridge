@@ -43,9 +43,9 @@ type remoteConnection struct {
 	closed     bool
 	queries    map[jsonrpc.ID]chan *jsonrpc.Response
 	// tools keeps the remote's tool listing for the argument headers of
-	// 2026-07-28 calls, and watching records that watchTools has started.
-	tools    proxy.ToolHeaders
-	watching bool
+	// 2026-07-28 calls, which watchTools keeps current.
+	tools proxy.ToolHeaders
+	watch sync.Once
 }
 
 type remoteHeadersKey struct{}
@@ -128,10 +128,6 @@ func (r *remoteConnection) read() {
 					}
 				}
 			}
-		}
-		// The stdio client's own listens may carry tool list changes too.
-		if notification, ok := msg.(*jsonrpc.Request); ok && notification.Method == "notifications/tools/list_changed" {
-			r.tools.Changed()
 		}
 		r.deliver(msg, err)
 		if err != nil {
@@ -229,16 +225,18 @@ func (r *remoteConnection) Write(ctx context.Context, msg jsonrpc.Message) error
 	r.mu.Unlock()
 	go func() {
 		defer r.writes.Done()
+		var err error
 		var params struct {
-			Meta map[string]json.RawMessage `json:"_meta"`
+			Meta mcp.Meta `json:"_meta"`
 		}
 		_ = json.Unmarshal(req.Params, &params)
-		var version string
-		_ = json.Unmarshal(params.Meta[mcp.MetaKeyProtocolVersion], &version)
-		var err error
+		version, _ := params.Meta[mcp.MetaKeyProtocolVersion].(string)
 		if r.client != nil && version >= proxy.CurrentVersion {
 			if req.Method == proxy.MethodCallTool {
-				r.watch(params.Meta, version)
+				r.watch.Do(func() {
+					r.writes.Add(1)
+					go r.watchTools(params.Meta, version)
+				})
 			}
 			err = r.writeCurrent(ctx, req)
 		} else {
@@ -265,40 +263,29 @@ func (r *remoteConnection) Write(ctx context.Context, msg jsonrpc.Message) error
 // listing is stale, so it lists the tools again and sends the request once
 // more: the remote checks the headers before it handles the request.
 func (r *remoteConnection) writeCurrent(ctx context.Context, req *jsonrpc.Request) error {
-	for retry := true; ; retry = false {
+	send := func() (kept bool, err error) {
 		headers := make(http.Header)
-		kept, err := r.tools.SetHeaders(ctx, headers, req, r.request)
-		if err == nil {
+		if kept, err = r.tools.SetHeaders(ctx, headers, req, r.request); err == nil {
 			err = r.Connection.Write(context.WithValue(ctx, remoteHeadersKey{}, headers), req)
 		}
-		var rpcErr *jsonrpc.Error
-		if !retry || !kept || !errors.As(err, &rpcErr) || rpcErr.Code != mcp.CodeHeaderMismatch {
-			return err
-		}
+		return kept, err
+	}
+	kept, err := send()
+	var rpcErr *jsonrpc.Error
+	if kept && errors.As(err, &rpcErr) && rpcErr.Code == mcp.CodeHeaderMismatch {
 		r.tools.Changed()
+		_, err = send()
 	}
-}
-
-// watch starts watchTools once, with the _meta of a 2026-07-28 tools/call.
-func (r *remoteConnection) watch(meta map[string]json.RawMessage, version string) {
-	r.mu.Lock()
-	start := !r.watching && !r.closed
-	if start {
-		r.watching = true
-		r.writes.Add(1)
-	}
-	r.mu.Unlock()
-	if start {
-		go r.watchTools(meta, version)
-	}
+	return err
 }
 
 // watchTools holds a subscriptions/listen stream for the remote's tool list
-// changes, so that r.tools can keep a listing until the list changes. Over
-// HTTP each listen is a request of its own, which the stdio client's listens
-// neither replace nor end. It listens again a second after an acknowledged
-// listen ends, and stops if the remote does not acknowledge one.
-func (r *remoteConnection) watchTools(meta map[string]json.RawMessage, version string) {
+// changes, with the _meta of a 2026-07-28 tools/call, so that r.tools can keep
+// a listing until the list changes. Over HTTP each listen is a request of its
+// own, which the stdio client's listens neither replace nor end. It listens
+// again a second after an acknowledged listen ends, and stops if the remote
+// does not acknowledge one.
+func (r *remoteConnection) watchTools(meta mcp.Meta, version string) {
 	defer r.writes.Done()
 	delete(meta, "progressToken")
 	params, _ := json.Marshal(map[string]any{"_meta": meta, "notifications": &mcp.NotificationSubscriptions{ToolsListChanged: true}})
@@ -326,27 +313,18 @@ func (r *remoteConnection) listenTools(params json.RawMessage, version string) b
 		return false
 	}
 	defer res.Body.Close()
-	if !strings.HasPrefix(res.Header.Get("Content-Type"), "text/event-stream") {
-		return false
-	}
 	acknowledged := false
-	defer func() {
-		if acknowledged {
-			r.tools.SetSubscribed(false)
-		}
-	}()
-	for msg, err := range remote.Events(res.Body, proxy.MaxMessageBytes) {
-		if err != nil {
-			continue
-		}
+	// A refusal has no events, and a response or an unreadable event ends the listen.
+	for msg := range remote.Events(res.Body, proxy.MaxMessageBytes) {
 		notification, ok := msg.(*jsonrpc.Request)
 		if !ok {
-			break // the remote ended the listen
+			break
 		}
 		switch notification.Method {
 		case "notifications/subscriptions/acknowledged":
 			var params mcp.SubscriptionsAcknowledgedParams
-			if json.Unmarshal(notification.Params, &params) != nil || !params.Notifications.ToolsListChanged {
+			_ = json.Unmarshal(notification.Params, &params)
+			if !params.Notifications.ToolsListChanged {
 				return false
 			}
 			acknowledged = true
@@ -354,6 +332,9 @@ func (r *remoteConnection) listenTools(params json.RawMessage, version string) b
 		case "notifications/tools/list_changed":
 			r.tools.Changed()
 		}
+	}
+	if acknowledged {
+		r.tools.SetSubscribed(false)
 	}
 	return acknowledged
 }

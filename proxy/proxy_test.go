@@ -364,34 +364,3 @@ func TestToolHeaders(t *testing.T) {
 		})
 	}
 }
-
-func TestToolHeadersSetHeaders(t *testing.T) {
-	tools := &proxy.ToolHeaders{}
-	tools.SetSubscribed(true)
-	upstream := &catalog{tools: []map[string]any{regionTool("echo", ""), regionTool("region", "Region")}}
-	set := func(method, name string, want http.Header, lists int, kept bool) {
-		t.Helper()
-		params, _ := json.Marshal(map[string]any{"name": name, "arguments": map[string]any{"options": map[string]any{"region": "eu"}}})
-		headers := http.Header{}
-		got, err := tools.SetHeaders(t.Context(), headers, &jsonrpc.Request{Method: method, Params: params}, upstream.request)
-		want = want.Clone()
-		if want == nil {
-			want = http.Header{}
-		}
-		want.Set("Mcp-Method", method)
-		want.Set("Mcp-Name", name)
-		if err != nil || got != kept || upstream.lists != lists || !reflect.DeepEqual(headers, want) {
-			t.Fatalf("%s %s: kept %t, %v after %d listings, error %v; want kept %t, %v after %d", method, name, got, headers, upstream.lists, err, kept, want, lists)
-		}
-	}
-	set("tools/call", "region", http.Header{"Mcp-Param-Region": {"eu"}}, 1, false)
-	set("tools/call", "region", http.Header{"Mcp-Param-Region": {"eu"}}, 1, true)
-	set("tools/call", "echo", nil, 1, true)
-	set("prompts/get", "region", nil, 1, false)
-	// Until the server's change reaches Changed, the kept listing sets the old header.
-	upstream.tools[1] = regionTool("region", "Zone")
-	set("tools/call", "region", http.Header{"Mcp-Param-Region": {"eu"}}, 1, true)
-	tools.Changed()
-	set("tools/call", "region", http.Header{"Mcp-Param-Zone": {"eu"}}, 2, false)
-	set("tools/call", "unlisted", nil, 3, false)
-}

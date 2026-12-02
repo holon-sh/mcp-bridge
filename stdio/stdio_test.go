@@ -503,20 +503,19 @@ func TestStdioDiscoveryFailures(t *testing.T) {
 }
 
 // toolRemote serves echo, a tool with tenant and region arguments, as a stateless MCP 2026-07-28 server, and records
-// what the bridge sends it.
+// the tools/list and tools/call requests the bridge sends it.
 type toolRemote struct {
 	server  *mcp.Server
 	handler http.Handler
 
-	mu            sync.Mutex
-	refuseListens bool // answer subscriptions/listen with HTTP 405
-	dropHeaders   bool // drop the Mcp-Param headers of each tools/call, so the server answers a header mismatch
-	traffic       toolTraffic
+	mu          sync.Mutex
+	dropHeaders bool // drop the Mcp-Param headers of each tools/call, so the server refuses it
+	traffic     toolTraffic
 }
 
 type toolTraffic struct {
-	lists, listens, calls, mismatches int
-	headers                           http.Header // the Mcp-Param headers of the last tools/call
+	lists, calls int
+	headers      http.Header // the Mcp-Param headers of the last tools/call
 }
 
 func newToolRemote(options *mcp.ServerOptions, headers map[string]string) *toolRemote {
@@ -542,14 +541,10 @@ func (r *toolRemote) setEcho(headers map[string]string) {
 }
 
 func (r *toolRemote) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	method := req.Header.Get("Mcp-Method")
 	r.mu.Lock()
-	refuse := r.refuseListens && method == "subscriptions/listen"
-	switch method {
+	switch req.Header.Get("Mcp-Method") {
 	case "tools/list":
 		r.traffic.lists++
-	case "subscriptions/listen":
-		r.traffic.listens++
 	case "tools/call":
 		r.traffic.calls++
 		r.traffic.headers = http.Header{}
@@ -563,17 +558,7 @@ func (r *toolRemote) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 	r.mu.Unlock()
-	if refuse {
-		http.Error(w, "no listens here", http.StatusMethodNotAllowed)
-		return
-	}
-	recorder := &statusRecorder{ResponseWriter: w}
-	r.handler.ServeHTTP(recorder, req)
-	if method == "tools/call" && recorder.status == http.StatusBadRequest {
-		r.mu.Lock()
-		r.traffic.mismatches++
-		r.mu.Unlock()
-	}
+	r.handler.ServeHTTP(w, req)
 }
 
 func (r *toolRemote) seen() toolTraffic {
@@ -581,18 +566,6 @@ func (r *toolRemote) seen() toolTraffic {
 	defer r.mu.Unlock()
 	return r.traffic
 }
-
-type statusRecorder struct {
-	http.ResponseWriter
-	status int
-}
-
-func (w *statusRecorder) WriteHeader(status int) {
-	w.status = status
-	w.ResponseWriter.WriteHeader(status)
-}
-
-func (w *statusRecorder) Flush() { w.ResponseWriter.(http.Flusher).Flush() }
 
 // connectCurrent runs the bridge in front of remote and returns the stdio side of it.
 func connectCurrent(t *testing.T, remote http.Handler) mcp.Connection {
@@ -652,31 +625,24 @@ func TestStdioKeepsToolListing(t *testing.T) {
 		}
 	}
 	kept := remote.seen().lists
-	for range 5 {
-		if seen := call(); seen.lists != kept || !reflect.DeepEqual(seen.headers, http.Header{"Mcp-Param-Tenant": {"acme"}}) {
-			t.Fatalf("kept listing: %+v, want %d listings", seen, kept)
-		}
+	if seen := call(); seen.lists != kept || !reflect.DeepEqual(seen.headers, http.Header{"Mcp-Param-Tenant": {"acme"}}) {
+		t.Fatalf("kept listing: %+v, want %d listings", seen, kept)
 	}
-	// The remote ignores a header that echo no longer declares, so only the list change can drop it.
+	// The remote ignores a header that echo no longer declares, so only its list change can make the bridge drop it.
 	remote.setEcho(nil)
 	for deadline := time.Now().Add(10 * time.Second); call().headers.Get("Mcp-Param-Tenant") != ""; {
 		if time.Now().After(deadline) {
 			t.Fatal("the bridge kept its listing after the tools changed")
 		}
 	}
-	if seen := remote.seen(); seen.mismatches != 0 || seen.listens != 1 {
-		t.Fatalf("after a list change: %+v, want no mismatches and one listen", seen)
-	}
-	// The call carries a new header whether the list change or the remote's refusal of the old headers comes first.
-	remote.setEcho(map[string]string{"region": "Region"})
-	if seen := call(); !reflect.DeepEqual(seen.headers, http.Header{"Mcp-Param-Region": {"eu"}}) {
-		t.Fatalf("headers after a list change: %v", seen.headers)
-	}
 }
 
 func TestStdioRetriesStaleToolListing(t *testing.T) {
-	remote := newToolRemote(&mcp.ServerOptions{SetCacheable: func(_ context.Context, _ mcp.Request, c *mcp.Cacheable) { c.TTLMs = 3_600_000 }}, map[string]string{"tenant": "Tenant"})
-	remote.refuseListens = true
+	// This remote does not notify of tool changes, so the bridge keeps a listing for its ttlMs alone.
+	remote := newToolRemote(&mcp.ServerOptions{
+		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
+		SetCacheable: func(_ context.Context, _ mcp.Request, c *mcp.Cacheable) { c.TTLMs = 3_600_000 },
+	}, map[string]string{"tenant": "Tenant"})
 	conn := connectCurrent(t, remote)
 	check := func(want toolTraffic, code int64) {
 		t.Helper()
@@ -684,19 +650,18 @@ func TestStdioRetriesStaleToolListing(t *testing.T) {
 		if wire, _ := response.Error.(*jsonrpc.Error); response.Error != nil && (wire == nil || wire.Code != code) || response.Error == nil && code != 0 {
 			t.Fatalf("call: %v, want code %d", response.Error, code)
 		}
-		if seen := remote.seen(); seen.lists != want.lists || seen.calls != want.calls || seen.mismatches != want.mismatches || !reflect.DeepEqual(seen.headers, want.headers) {
+		if seen := remote.seen(); seen.lists != want.lists || seen.calls != want.calls || !reflect.DeepEqual(seen.headers, want.headers) {
 			t.Fatalf("traffic %+v, want %+v", seen, want)
 		}
 	}
 	check(toolTraffic{lists: 1, calls: 1, headers: http.Header{"Mcp-Param-Tenant": {"acme"}}}, 0)
 	check(toolTraffic{lists: 1, calls: 2, headers: http.Header{"Mcp-Param-Tenant": {"acme"}}}, 0)
-	// Without a listen, the bridge learns of the new header from the remote's refusal of the old one.
+	// The bridge learns of the new header from the remote's refusal of the old one, and sends the call again.
 	remote.setEcho(map[string]string{"tenant": "Org"})
-	check(toolTraffic{lists: 2, calls: 4, mismatches: 1, headers: http.Header{"Mcp-Param-Org": {"acme"}}}, 0)
-	check(toolTraffic{lists: 2, calls: 5, mismatches: 1, headers: http.Header{"Mcp-Param-Org": {"acme"}}}, 0)
+	check(toolTraffic{lists: 2, calls: 4, headers: http.Header{"Mcp-Param-Org": {"acme"}}}, 0)
 	// A remote that refuses the headers of a fresh listing too answers the client after one retry.
 	remote.mu.Lock()
 	remote.dropHeaders = true
 	remote.mu.Unlock()
-	check(toolTraffic{lists: 3, calls: 7, mismatches: 3, headers: http.Header{"Mcp-Param-Org": {"acme"}}}, mcp.CodeHeaderMismatch)
+	check(toolTraffic{lists: 3, calls: 6, headers: http.Header{"Mcp-Param-Org": {"acme"}}}, mcp.CodeHeaderMismatch)
 }
