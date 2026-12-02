@@ -389,12 +389,11 @@ func setHeaders(headers http.Header, req *jsonrpc.Request, tool func(Request) ([
 }
 
 // nameFields holds, for each method that carries a name in the Mcp-Name
-// header, the params field that holds it. The Tasks extension's methods carry
-// their task's ID and the Events extension's methods their event's name, as
-// the [Tasks routing headers] and [Events routing headers] require.
+// header, the params field that holds it, including the [Tasks] and [Events]
+// extensions' methods.
 //
-// [Tasks routing headers]: https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks#streamable-http-routing-headers
-// [Events routing headers]: https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md#streamable-http-routing-headers
+// [Tasks]: https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks#streamable-http-routing-headers
+// [Events]: https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md#streamable-http-routing-headers
 var nameFields = map[string]string{
 	MethodCallTool:       "name",
 	MethodGetPrompt:      "name",

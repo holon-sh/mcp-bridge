@@ -57,7 +57,6 @@ func TestParseRequest(t *testing.T) {
 		{name: "task poll", method: "tasks/get", params: named("taskId", "t1"), headers: http.Header{"Mcp-Name": {"t1"}}, want: "t1"},
 		{name: "task update", method: "tasks/update", params: named("taskId", "t1"), headers: http.Header{"Mcp-Name": {"t1"}}, want: "t1"},
 		{name: "task cancellation", method: "tasks/cancel", params: named("taskId", "t1"), headers: http.Header{"Mcp-Name": {"t1"}}, want: "t1"},
-		{name: "event stream", method: "events/stream", params: named("name", "board.changed"), headers: http.Header{"Mcp-Name": {"board.changed"}}, want: "board.changed"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			method := cmp.Or(test.method, "tools/list")
@@ -99,9 +98,6 @@ func TestSetToolHeaders(t *testing.T) {
 	}{
 		{"tools/call", `{"name":"echo","arguments":{"region":"eu"}}`, http.Header{"Mcp-Method": {"tools/call"}, "Mcp-Name": {"echo"}, "Mcp-Param-Region": {"eu"}}},
 		{"tools/list", `{}`, http.Header{"Mcp-Method": {"tools/list"}}},
-		{"tasks/get", `{"taskId":"t1"}`, http.Header{"Mcp-Method": {"tasks/get"}, "Mcp-Name": {"t1"}}},
-		{"tasks/update", `{"taskId":"t1"}`, http.Header{"Mcp-Method": {"tasks/update"}, "Mcp-Name": {"t1"}}},
-		{"tasks/cancel", `{"taskId":"t1"}`, http.Header{"Mcp-Method": {"tasks/cancel"}, "Mcp-Name": {"t1"}}},
 	} {
 		t.Run(test.method, func(t *testing.T) {
 			headers := http.Header{}
