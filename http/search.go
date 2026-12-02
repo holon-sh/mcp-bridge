@@ -32,10 +32,7 @@ func WithSearch(next http.Handler, maxMessageBytes int64) http.Handler {
 	s := &search{next: next}
 	own := mcp.NewStreamableHTTPHandler(s.server, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		method, name, issue := proxy.ParseHeaders(r.Header, proxy.CurrentVersion)
-		switch {
-		case issue != nil:
-			next.ServeHTTP(w, r)
+		switch method, name, _ := proxy.ParseHeaders(r.Header, proxy.CurrentVersion); {
 		case method == proxy.MethodCallTool && name == callTool.Name:
 			s.call(w, r, maxMessageBytes)
 		case method == proxy.MethodListTools, method == proxy.MethodCallTool && (name == searchTool.Name || name == describeTool.Name):
@@ -65,6 +62,8 @@ var (
 )
 
 const searchMatches = 20
+
+var schemas = mcp.NewSchemaCache()
 
 type search struct {
 	next   http.Handler
@@ -103,7 +102,7 @@ type describeInput struct {
 
 // server answers r's tools/list, search or describe, reading next's tools with r's headers.
 func (s *search) server(r *http.Request) *mcp.Server {
-	server := mcp.NewServer(translate.Bridge, &mcp.ServerOptions{SupportedProtocolVersions: []string{proxy.CurrentVersion}})
+	server := mcp.NewServer(translate.Bridge, &mcp.ServerOptions{SupportedProtocolVersions: []string{proxy.CurrentVersion}, SchemaCache: schemas})
 	mcp.AddTool(server, &searchTool, func(ctx context.Context, request *mcp.CallToolRequest, input searchInput) (*mcp.CallToolResult, searchOutput, error) {
 		tools, err := s.list(r, request.Params.Meta)
 		return nil, searchOutput{best(tools, input.Query)}, err
@@ -141,10 +140,10 @@ func (s *search) call(w http.ResponseWriter, r *http.Request, maxMessageBytes in
 	if request.Message != nil {
 		id = request.Message.ID
 	}
-	var target struct {
+	target := struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
-	}
+	}{Arguments: json.RawMessage(`{}`)}
 	var tool listedTool
 	if issue == nil {
 		_ = json.Unmarshal(request.Params["arguments"], &target)
@@ -157,18 +156,14 @@ func (s *search) call(w http.ResponseWriter, r *http.Request, maxMessageBytes in
 		}
 	}
 	if issue != nil {
-		WriteError(w, cmp.Or(proxy.ErrorStatus(issue.Code), http.StatusBadRequest), id, issue)
+		WriteError(w, http.StatusBadRequest, id, issue)
 		return
 	}
 	request.Params["name"], _ = json.Marshal(tool.Name)
 	request.Params["arguments"] = target.Arguments
-	if target.Arguments == nil {
-		request.Params["arguments"] = json.RawMessage(`{}`)
-	}
-	forwarded := &jsonrpc.Request{ID: id, Method: proxy.MethodCallTool}
-	forwarded.Params, _ = json.Marshal(request.Params)
-	r = currentRequest(r.Context(), r, forwarded)
-	if err := proxy.SetToolHeaders(r.Header, forwarded, tool.InputSchema); err != nil {
+	request.Message.Params, _ = json.Marshal(request.Params)
+	r = currentRequest(r.Context(), r, request.Message)
+	if err := proxy.SetToolHeaders(r.Header, request.Message, tool.InputSchema); err != nil {
 		writeHeaderError(w, id, err)
 		return
 	}

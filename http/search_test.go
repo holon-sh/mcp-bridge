@@ -27,7 +27,10 @@ func TestSearch(t *testing.T) {
 		{"a list without a lifetime is read for each request", mcp.Cacheable{}, 5},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			server := mcp.NewServer(&mcp.Implementation{Name: "shop", Version: "1"}, &mcp.ServerOptions{SupportedProtocolVersions: []string{proxy.CurrentVersion}})
+			server := mcp.NewServer(&mcp.Implementation{Name: "shop", Version: "1"}, &mcp.ServerOptions{
+				SupportedProtocolVersions: []string{proxy.CurrentVersion},
+				SetCacheable:              func(_ context.Context, _ mcp.Request, cacheable *mcp.Cacheable) { *cacheable = test.cache },
+			})
 			schema := json.RawMessage(`{"type":"object","properties":{"tenant":{"type":"string","x-mcp-header":"Tenant"},"name":{"type":"string"}}}`)
 			server.AddTool(&mcp.Tool{Name: "create_customer", Title: "Create a customer", InputSchema: schema},
 				func(_ context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -45,15 +48,6 @@ func TestSearch(t *testing.T) {
 					return &mcp.CallToolResult{Content: []mcp.Content{}}, nil
 				})
 			}
-			server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
-				return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
-					result, err := next(ctx, method, request)
-					if listed, ok := result.(*mcp.ListToolsResult); ok {
-						listed.Cacheable = test.cache
-					}
-					return result, err
-				}
-			})
 			var lists atomic.Int64
 			tools := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 			bridge := httptest.NewServer(mcphttp.WithSearch(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
