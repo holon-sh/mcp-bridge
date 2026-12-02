@@ -29,14 +29,15 @@ import (
 )
 
 var (
-	name    = flag.String("name", "", "the bridge's name in the output")
-	command = flag.String("cmd", "", "the shell command that starts the bridge; it starts the stdio echo server with $BENCH_SERVER, or reaches the HTTP one at $BENCH_REMOTE. Empty calls the echo server without a bridge")
-	address = flag.String("url", "stdio", "where to call: the bridge's Streamable HTTP endpoint, stdio, or $BENCH_REMOTE")
-	echo    = flag.String("echo", "", "the echo server's binary")
-	current = flag.Bool("current", false, "speak MCP 2026-07-28 over HTTP, not 2025-06-18")
-	callers = flag.Int("callers", 32, "concurrent callers")
-	length  = flag.Duration("for", 5*time.Second, "how long the concurrent callers call")
-	output  = flag.String("log", os.DevNull, "where the bridge's and the echo server's own output goes")
+	name          = flag.String("name", "", "the bridge's name in the output")
+	command       = flag.String("cmd", "", "the shell command that starts the bridge; it starts the stdio echo server with $BENCH_SERVER, or reaches the HTTP one at $BENCH_REMOTE. Empty calls the echo server without a bridge")
+	address       = flag.String("url", "stdio", "where to call: the bridge's Streamable HTTP endpoint, stdio, or $BENCH_REMOTE")
+	echo          = flag.String("echo", "", "the echo server's binary")
+	current       = flag.Bool("current", false, "speak MCP 2026-07-28, not 2025-06-18, and have the echo server on Streamable HTTP serve it too")
+	currentRemote = flag.Bool("current-remote", false, "have the echo server on Streamable HTTP serve MCP 2026-07-28 alone")
+	callers       = flag.Int("callers", 32, "concurrent callers")
+	length        = flag.Duration("for", 5*time.Second, "how long the concurrent callers call")
+	output        = flag.String("log", os.DevNull, "where the bridge's and the echo server's own output goes")
 )
 
 func main() {
@@ -53,7 +54,8 @@ func run() error {
 		return err
 	}
 	defer logged.Close()
-	remote := exec.Command(*echo, "-listen", "127.0.0.1:0")
+	remote := exec.Command(*echo, "-listen", "127.0.0.1:0",
+		"-stateless="+strconv.FormatBool(*current), "-current="+strconv.FormatBool(*currentRemote))
 	remote.Stderr = logged
 	endpoint, _ := remote.StdoutPipe()
 	if err := remote.Start(); err != nil {

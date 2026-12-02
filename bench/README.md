@@ -25,6 +25,11 @@ The row without a bridge is `bench` calling `bench/echo` directly, over stdio fo
 connect: the floor a bridge adds to. The chart is of the median time of a call from an MCP 2025-06-18 client, with serve
 as "stdio to HTTP" and connect as "HTTP to stdio", and leaves that row out.
 
+In connect, `bench/echo` serves Streamable HTTP on the Go SDK's stateful handler, which serves the 2025 versions. The
+SDK serves MCP 2026-07-28 only on its stateless handler, which gives each request a session of its own and is slower.
+`bench/echo` serves that way, and every version, for `bench` calling as an MCP 2026-07-28 client, with its own row
+without a bridge; and 2026-07-28 alone for the row that mcp-bridge translates for.
+
 ## Results
 
 2 December 2026, Apple M5 Pro, the median and range of three runs, fastest call first. No call failed in these runs.
@@ -57,19 +62,44 @@ Called as an MCP 2026-07-28 client, by the two bridges that serve that version:
 | punkpeye/mcp-remote (`mcp-remote` 0.17.2) | 319 µs (300 to 331) | 7,405 (7,291 to 7,496) |
 | sparfenyuk/mcp-proxy (`mcp-proxy` 0.15.2) | 1.54 ms (1.52 to 1.55) | 801 (757 to 883) |
 
+Called as an MCP 2026-07-28 client, by the bridges that answer one, of a `bench/echo` that serves every version:
+
+| Bridge | A call | Calls a second |
+| --- | --- | --- |
+| none, over Streamable HTTP | 116 µs (115 to 119) | 4,618 (4,379 to 4,669) |
+| holon-sh/mcp-bridge, at 122855c | 418 µs (403 to 547) | 2,584 (2,508 to 2,615) |
+| punkpeye/mcp-remote (`mcp-remote` 0.17.2) | 433 µs (372 to 505) | 4,338 (3,589 to 4,448) |
+
+Called as an MCP 2025-06-18 client, of a `bench/echo` that serves MCP 2026-07-28 alone, which only mcp-bridge
+translates for:
+
+| Bridge | A call | Calls a second |
+| --- | --- | --- |
+| holon-sh/mcp-bridge, at 122855c | 441 µs (422 to 545) | 2,486 (2,483 to 2,605) |
+
 The machine was not idle: other work kept its load average near 5.5, which widens the ranges. The sparfenyuk/mcp-proxy
 serve row is from three runs after the others, because a process left from an earlier trial held its port during them.
+The last two tables are from three later runs, with the load average between 7 and 10.
 
 ## What differs between the bridges
 
-- **Protocol upstream.** In connect, mcp-bridge finds that `bench/echo` serves MCP 2026-07-28 and calls it that way,
-  one HTTP request a call. The others hold a 2025 session with it.
-- **Connections.** In connect, the other bridges reuse their HTTP connections to `bench/echo`. mcp-bridge uses
-  `http.DefaultTransport`, which keeps two idle connections a host, so it opens a new one for most concurrent calls
-  and leaves it in TIME_WAIT. In three later runs this used up the ephemeral ports and 18 to 102 of about 40,000
-  calls failed. `run.sh` waits for those sockets to close before the next bridge.
-- **Checks.** Called as an MCP 2026-07-28 client, mcp-bridge lists the server's tools before every `tools/call`, to
-  check the call's `x-mcp-header` arguments against the tool's schema: two round trips to the server a call.
+- **Protocol upstream.** In connect, mcp-bridge relays a 2025 client's session to a server that serves a 2025 version,
+  as the others do, and sends each of a 2026-07-28 client's requests as one HTTP request. Only for a server that
+  serves 2026-07-28 alone does it translate a 2025 client's session into 2026-07-28 requests; the others send that
+  server a 2025 `initialize`, which it refuses. Of the others, only mcp-remote answers a 2026-07-28 client: it
+  initializes a 2025 session of its own, then forwards each request as a 2026-07-28 one. supergateway forwards each
+  under its session's 2025 version, which the server refuses, and sparfenyuk/mcp-proxy refuses any request before an
+  `initialize`.
+- **Connections.** In connect, supergateway and mcp-remote reuse their HTTP connections to `bench/echo`, and
+  sparfenyuk/mcp-proxy opens about one a call, leaving it in TIME_WAIT. So did mcp-bridge, for most concurrent calls, at
+  8bf3fa2, the commit of its 2025 connect row: it used `http.DefaultTransport`, which keeps two idle connections a
+  host. In three later runs this used up the ephemeral ports and 18 to 102 of about 40,000 calls failed. Since 6624708
+  and 8ba99a3 it reuses them, leaving fewer than 100 sockets in TIME_WAIT after about 45,000 calls. `run.sh` waits for
+  TIME_WAIT sockets to close before the next bridge.
+- **Checks.** Called as an MCP 2026-07-28 client, mcp-bridge checks each `tools/call`'s `x-mcp-header` arguments
+  against the tool's schema. In connect it lists the server's tools before every call to do so: two HTTP requests to
+  the server a call, where mcp-remote sends one. serve did the same at 8bf3fa2, the commit of its 2026-07-28 row; since
+  122855c it keeps the listing between calls.
 
 ## How each bridge is run
 
