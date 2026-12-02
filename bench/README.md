@@ -1,7 +1,8 @@
 # Benchmark
 
 `bench/run.sh` measures how long an MCP tool call takes through mcp-bridge and through the other bridges between
-stdio and Streamable HTTP with more than 100 stars on GitHub. It needs `go`, `node`, `npm` and `uv`.
+stdio and Streamable HTTP with more than 100 stars on GitHub, and redraws the chart in the [README](../README.md). It
+needs `go`, `node`, `npm` and `uv`.
 
 ```sh
 bench/run.sh      # three runs of each bridge
@@ -21,7 +22,8 @@ It measures both directions:
 - **connect**: `bench/echo` serves Streamable HTTP, and `bench` calls the bridge over stdio.
 
 The row without a bridge is `bench` calling `bench/echo` directly, over stdio for serve and over Streamable HTTP for
-connect: the floor a bridge adds to.
+connect: the floor a bridge adds to. The chart is of the median time of a call from an MCP 2025-06-18 client, with serve
+as "stdio to HTTP" and connect as "HTTP to stdio", and leaves that row out.
 
 ## Results
 
@@ -31,31 +33,32 @@ connect: the floor a bridge adds to.
 
 | Bridge | A call | Calls a second |
 | --- | --- | --- |
-| none, over stdio | 0.04 ms (0.04 to 0.05) | 21,003 (20,124 to 22,549) |
-| mcp-bridge, at 8bf3fa2 | 0.12 ms (0.12 to 0.12) | 14,709 (13,799 to 14,881) |
-| tbxark/mcp-proxy 1.6.0 | 0.13 ms (0.13 to 0.21) | 11,016 (10,516 to 11,473) |
-| supercorp-ai/supergateway 4.4.0 | 0.15 ms (0.15 to 0.17) | 14,614 (14,295 to 14,905) |
-| punkpeye/mcp-proxy 6.11.3 | 0.21 ms (0.20 to 0.22) | 12,830 (11,480 to 12,972) |
-| sparfenyuk/mcp-proxy 0.15.2 | 0.67 ms (0.66 to 0.69) | 2,946 (2,846 to 3,271) |
+| none, over stdio | 43.0 µs (42.0 to 48.0) | 21,003 (20,124 to 22,549) |
+| holon-sh/mcp-bridge, at 8bf3fa2 | 123 µs (123 to 124) | 14,709 (13,799 to 14,881) |
+| tbxark/mcp-proxy (v1.6.0) | 127 µs (126 to 213) | 11,016 (10,516 to 11,473) |
+| supercorp-ai/supergateway (`supergateway` 4.4.0) | 153 µs (148 to 165) | 14,614 (14,295 to 14,905) |
+| punkpeye/mcp-proxy (`mcp-proxy` 6.11.3) | 210 µs (196 to 220) | 12,830 (11,480 to 12,972) |
+| sparfenyuk/mcp-proxy (`mcp-proxy` 0.15.2) | 668 µs (663 to 688) | 2,946 (2,846 to 3,271) |
 
 Called as an MCP 2026-07-28 client, by the two bridges that serve that version:
 
 | Bridge | A call | Calls a second |
 | --- | --- | --- |
-| mcp-bridge, at 8bf3fa2 | 0.20 ms (0.19 to 0.20) | 5,935 (5,802 to 5,983) |
-| punkpeye/mcp-proxy 6.11.3 | 0.26 ms (0.25 to 0.32) | 12,596 (11,809 to 13,386) |
+| holon-sh/mcp-bridge, at 8bf3fa2 | 196 µs (189 to 197) | 5,935 (5,802 to 5,983) |
+| punkpeye/mcp-proxy (`mcp-proxy` 6.11.3) | 260 µs (250 to 320) | 12,596 (11,809 to 13,386) |
 
 ### connect: a Streamable HTTP server, called over stdio
 
 | Bridge | A call | Calls a second |
 | --- | --- | --- |
-| none, over Streamable HTTP | 0.07 ms (0.07 to 0.08) | 11,181 (10,324 to 11,451) |
-| mcp-bridge, at 8bf3fa2 | 0.13 ms (0.12 to 0.13) | 6,013 (5,862 to 8,320) |
-| supercorp-ai/supergateway 4.4.0 | 0.24 ms (0.23 to 0.26) | 8,171 (7,951 to 9,075) |
-| punkpeye/mcp-remote 0.17.2 | 0.32 ms (0.30 to 0.33) | 7,405 (7,291 to 7,496) |
-| sparfenyuk/mcp-proxy 0.15.2 | 1.5 ms (1.5 to 1.5) | 801 (757 to 883) |
+| none, over Streamable HTTP | 72.0 µs (70.0 to 75.0) | 11,181 (10,324 to 11,451) |
+| holon-sh/mcp-bridge, at 8bf3fa2 | 127 µs (119 to 127) | 6,013 (5,862 to 8,320) |
+| supercorp-ai/supergateway (`supergateway` 4.4.0) | 239 µs (229 to 256) | 8,171 (7,951 to 9,075) |
+| punkpeye/mcp-remote (`mcp-remote` 0.17.2) | 319 µs (300 to 331) | 7,405 (7,291 to 7,496) |
+| sparfenyuk/mcp-proxy (`mcp-proxy` 0.15.2) | 1.54 ms (1.52 to 1.55) | 801 (757 to 883) |
 
-The machine was not idle: other work kept its load average near 5.5, which widens the ranges.
+The machine was not idle: other work kept its load average near 5.5, which widens the ranges. The sparfenyuk/mcp-proxy
+serve row is from three runs after the others, because a process left from an earlier trial held its port during them.
 
 ## What differs between the bridges
 

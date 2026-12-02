@@ -9,6 +9,15 @@
 A Go library and CLI that forwards MCP between stdio and HTTP using the
 [official Go MCP SDK](https://github.com/modelcontextprotocol/go-sdk).
 
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/benchmark-dark.svg">
+  <img src=".github/benchmark-light.svg" alt="A bar chart of the median time of a tool call through each bridge. stdio to HTTP: holon-sh/mcp-bridge 123 µs, tbxark/mcp-proxy 127 µs, supercorp-ai/supergateway 153 µs, punkpeye/mcp-proxy 210 µs, sparfenyuk/mcp-proxy 668 µs. HTTP to stdio: holon-sh/mcp-bridge 127 µs, supercorp-ai/supergateway 239 µs, punkpeye/mcp-remote 319 µs, sparfenyuk/mcp-proxy 1.54 ms.">
+</picture>
+</p>
+
+<p align="center"><i>The median time of a tool call through each bridge, to a server on the same machine. <a href="bench">How it is measured.</a></i></p>
+
 ## Install
 
 ```sh

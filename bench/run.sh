@@ -1,5 +1,6 @@
 #!/bin/sh
-# Measures mcp-bridge and other MCP bridges between stdio and Streamable HTTP, in both directions.
+# Measures mcp-bridge and other MCP bridges between stdio and Streamable HTTP, in both directions, and redraws the
+# chart in the README.
 # It needs go, node, npm and uv, and installs the other bridges under $BENCH_WORK.
 #
 #   bench/run.sh [runs]
@@ -35,7 +36,7 @@ bin=$work/node_modules/.bin
 for _ in $(seq "${1:-3}"); do
 	# A stdio server, called over Streamable HTTP.
 	measure "serve	none (stdio)" stdio
-	measure "serve	mcp-bridge" http://127.0.0.1:4200/mcp \
+	measure "serve	holon-sh/mcp-bridge" http://127.0.0.1:4200/mcp \
 		"$work/mcp-bridge serve --listen 127.0.0.1:4200 -- \$BENCH_SERVER"
 	measure "serve	supercorp-ai/supergateway" http://127.0.0.1:4201/mcp \
 		"$bin/supergateway --stdio \$BENCH_SERVER --outputTransport streamableHttp --stateful --host 127.0.0.1 --port 4201 --logLevel none"
@@ -46,15 +47,16 @@ for _ in $(seq "${1:-3}"); do
 	measure "serve	tbxark/mcp-proxy" http://127.0.0.1:4204/echo/mcp \
 		"$work/bin/mcp-proxy -config $work/tbxark.json -log-level error"
 	# The same, called as an MCP 2026-07-28 client, by the bridges that serve that version.
-	measure "serve-2026	mcp-bridge" http://127.0.0.1:4200/mcp \
+	measure "serve-2026	holon-sh/mcp-bridge" http://127.0.0.1:4200/mcp \
 		"$work/mcp-bridge serve --listen 127.0.0.1:4200 -- \$BENCH_SERVER" -current
 	measure "serve-2026	punkpeye/mcp-proxy" http://127.0.0.1:4203/mcp \
 		"$bin/mcp-proxy --host 127.0.0.1 --port 4203 --server stream -- \$BENCH_SERVER" -current
 	# A Streamable HTTP server, called over stdio.
 	measure "connect	none (HTTP)" '$BENCH_REMOTE'
-	measure "connect	mcp-bridge" stdio "$work/mcp-bridge connect \$BENCH_REMOTE"
+	measure "connect	holon-sh/mcp-bridge" stdio "$work/mcp-bridge connect \$BENCH_REMOTE"
 	measure "connect	supercorp-ai/supergateway" stdio "$bin/supergateway --streamableHttp \$BENCH_REMOTE --logLevel none"
 	measure "connect	sparfenyuk/mcp-proxy" stdio \
 		"$work/mcp-proxy-py/bin/mcp-proxy --transport streamablehttp --log-level WARNING \$BENCH_REMOTE"
 	measure "connect	punkpeye/mcp-remote" stdio "$bin/mcp-remote \$BENCH_REMOTE --transport http-only"
 done | tee "$work/results.tsv"
+go run ./bench/chart <"$work/results.tsv"

@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 450" width="760" height="450" role="img" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<text x="232" y="24" font-size="13" font-weight="600" fill="#59636e">stdio to HTTP</text>
+<line x1="232.0" y1="34" x2="232.0" y2="224" stroke="#d1d9e0"/>
+<line x1="336.0" y1="34" x2="336.0" y2="224" stroke="#d1d9e0"/>
+<line x1="440.0" y1="34" x2="440.0" y2="224" stroke="#d1d9e0"/>
+<line x1="544.0" y1="34" x2="544.0" y2="224" stroke="#d1d9e0"/>
+<line x1="648.0" y1="34" x2="648.0" y2="224" stroke="#d1d9e0"/>
+<path d="M232 43h21.6a4.0 4.0 0 0 1 4.0 4.0v12.0a4.0 4.0 0 0 1 -4.0 4.0h-21.6z" fill="#2a78d6"/>
+<text x="220" y="57.5" font-size="14" font-weight="600" fill="#1f2328" text-anchor="end">holon-sh/mcp-bridge</text>
+<text x="265.6" y="57.5" font-size="13" font-weight="600" fill="#1f2328" stroke="#ffffff" stroke-width="4" paint-order="stroke">123 µs</text>
+<path d="M232 81h22.4a4.0 4.0 0 0 1 4.0 4.0v12.0a4.0 4.0 0 0 1 -4.0 4.0h-22.4z" fill="#818b98"/>
+<text x="220" y="95.5" font-size="14" font-weight="400" fill="#1f2328" text-anchor="end">tbxark/mcp-proxy</text>
+<text x="266.4" y="95.5" font-size="13" font-weight="400" fill="#1f2328" stroke="#ffffff" stroke-width="4" paint-order="stroke">127 µs</text>
+<path d="M232 119h27.8a4.0 4.0 0 0 1 4.0 4.0v12.0a4.0 4.0 0 0 1 -4.0 4.0h-27.8z" fill="#818b98"/>
+<text x="220" y="133.5" font-size="14" font-weight="400" fill="#1f2328" text-anchor="end">supercorp-ai/supergateway</text>
+<text x="271.8" y="133.5" font-size="13" font-weight="400" fill="#1f2328" stroke="#ffffff" stroke-width="4" paint-order="stroke">153 µs</text>
+<path d="M232 157h39.7a4.0 4.0 0 0 1 4.0 4.0v12.0a4.0 4.0 0 0 1 -4.0 4.0h-39.7z" fill="#818b98"/>
+<text x="220" y="171.5" font-size="14" font-weight="400" fill="#1f2328" text-anchor="end">punkpeye/mcp-proxy</text>
+<text x="283.7" y="171.5" font-size="13" font-weight="400" fill="#1f2328" stroke="#ffffff" stroke-width="4" paint-order="stroke">210 µs</text>
+<path d="M232 195h134.9a4.0 4.0 0 0 1 4.0 4.0v12.0a4.0 4.0 0 0 1 -4.0 4.0h-134.9z" fill="#818b98"/>
+<text x="220" y="209.5" font-size="14" font-weight="400" fill="#1f2328" text-anchor="end">sparfenyuk/mcp-proxy</text>
+<text x="378.9" y="209.5" font-size="13" font-weight="400" fill="#1f2328" stroke="#ffffff" stroke-width="4" paint-order="stroke">668 µs</text>
+<text x="232" y="254" font-size="13" font-weight="600" fill="#59636e">HTTP to stdio</text>
+<line x1="232.0" y1="264" x2="232.0" y2="416" stroke="#d1d9e0"/>
+<line x1="336.0" y1="264" x2="336.0" y2="416" stroke="#d1d9e0"/>
+<line x1="440.0" y1="264" x2="440.0" y2="416" stroke="#d1d9e0"/>
+<line x1="544.0" y1="264" x2="544.0" y2="416" stroke="#d1d9e0"/>
+<line x1="648.0" y1="264" x2="648.0" y2="416" stroke="#d1d9e0"/>
+<path d="M232 273h22.4a4.0 4.0 0 0 1 4.0 4.0v12.0a4.0 4.0 0 0 1 -4.0 4.0h-22.4z" fill="#2a78d6"/>
+<text x="220" y="287.5" font-size="14" font-weight="600" fill="#1f2328" text-anchor="end">holon-sh/mcp-bridge</text>
+<text x="266.4" y="287.5" font-size="13" font-weight="600" fill="#1f2328" stroke="#ffffff" stroke-width="4" paint-order="stroke">127 µs</text>
+<path d="M232 311h45.7a4.0 4.0 0 0 1 4.0 4.0v12.0a4.0 4.0 0 0 1 -4.0 4.0h-45.7z" fill="#818b98"/>
+<text x="220" y="325.5" font-size="14" font-weight="400" fill="#1f2328" text-anchor="end">supercorp-ai/supergateway</text>
+<text x="289.7" y="325.5" font-size="13" font-weight="400" fill="#1f2328" stroke="#ffffff" stroke-width="4" paint-order="stroke">239 µs</text>
+<path d="M232 349h62.4a4.0 4.0 0 0 1 4.0 4.0v12.0a4.0 4.0 0 0 1 -4.0 4.0h-62.4z" fill="#818b98"/>
+<text x="220" y="363.5" font-size="14" font-weight="400" fill="#1f2328" text-anchor="end">punkpeye/mcp-remote</text>
+<text x="306.4" y="363.5" font-size="13" font-weight="400" fill="#1f2328" stroke="#ffffff" stroke-width="4" paint-order="stroke">319 µs</text>
+<path d="M232 387h317.2a4.0 4.0 0 0 1 4.0 4.0v12.0a4.0 4.0 0 0 1 -4.0 4.0h-317.2z" fill="#818b98"/>
+<text x="220" y="401.5" font-size="14" font-weight="400" fill="#1f2328" text-anchor="end">sparfenyuk/mcp-proxy</text>
+<text x="561.2" y="401.5" font-size="13" font-weight="400" fill="#1f2328" stroke="#ffffff" stroke-width="4" paint-order="stroke">1.54 ms</text>
+<text x="232.0" y="434" font-size="12" fill="#59636e" text-anchor="middle">0</text>
+<text x="336.0" y="434" font-size="12" fill="#59636e" text-anchor="middle">0.5 ms</text>
+<text x="440.0" y="434" font-size="12" fill="#59636e" text-anchor="middle">1 ms</text>
+<text x="544.0" y="434" font-size="12" fill="#59636e" text-anchor="middle">1.5 ms</text>
+<text x="648.0" y="434" font-size="12" fill="#59636e" text-anchor="middle">2 ms</text>
+</svg>
