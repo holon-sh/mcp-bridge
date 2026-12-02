@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	mcpbridge "github.com/holon-sh/mcp-bridge/stdio"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -281,6 +282,54 @@ func TestStdioRequestCancellation(t *testing.T) {
 	<-stopped
 	if _, err := session.ListTools(t.Context(), nil); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestStdioCallStreamEnd(t *testing.T) {
+	for _, version := range []string{"2025-11-25", "2026-07-28"} {
+		t.Run(version, func(t *testing.T) {
+			server := mcp.NewServer(&mcp.Implementation{Name: "stream", Version: "1"}, nil)
+			for _, name := range []string{"ends", "lingers"} {
+				mcp.AddTool(server, &mcp.Tool{Name: name}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+					return &mcp.CallToolResult{}, nil, nil
+				})
+			}
+			handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+			aborted := make(chan bool, 2)
+			session, _ := connectClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				handler.ServeHTTP(w, r)
+				// Hold the call's stream open after its response.
+				var hold <-chan time.Time
+				switch {
+				case bytes.Contains(body, []byte(`"ends"`)):
+					hold = time.After(100 * time.Millisecond)
+				case !bytes.Contains(body, []byte(`"lingers"`)):
+					return
+				}
+				select {
+				case <-r.Context().Done():
+					aborted <- true
+				case <-hold:
+					aborted <- false
+				}
+			}), nil, version)
+			if _, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "ends", Arguments: map[string]any{}}); err != nil {
+				t.Fatal(err)
+			}
+			if <-aborted {
+				t.Fatal("aborted a call's stream after its response")
+			}
+			if _, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "lingers", Arguments: map[string]any{}}); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-aborted:
+			case <-time.After(10 * time.Second):
+				t.Fatal("waited on a call's stream that never ends")
+			}
+		})
 	}
 }
 

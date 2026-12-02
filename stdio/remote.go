@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/holon-sh/mcp-bridge/internal/remote"
@@ -36,7 +37,7 @@ type remoteConnection struct {
 	mu         sync.Mutex
 	version    string
 	initialize jsonrpc.ID
-	calls      map[jsonrpc.ID]context.CancelFunc
+	calls      map[jsonrpc.ID]*remoteCall
 	once       sync.Once
 	writes     sync.WaitGroup
 	closed     bool
@@ -45,9 +46,38 @@ type remoteConnection struct {
 
 type remoteHeadersKey struct{}
 
+type remoteCallKey struct{}
+
+// remoteCall cancels a call's HTTP exchanges once its response has arrived and
+// their bodies have closed, so their connections stay open for other calls.
+type remoteCall struct {
+	cancel context.CancelFunc
+	open   atomic.Int32 // the response until it arrives, and each body until it closes
+}
+
+func (c *remoteCall) release() bool {
+	if c.open.Add(-1) > 0 {
+		return false
+	}
+	c.cancel()
+	return true
+}
+
+type remoteBody struct {
+	io.ReadCloser
+	call *remoteCall
+	once sync.Once
+}
+
+func (b *remoteBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.once.Do(func() { b.call.release() })
+	return err
+}
+
 func connectRemote(ctx context.Context, transport mcp.Transport) (mcp.Connection, error) {
 	ctx, cancel := context.WithCancel(ctx)
-	r := &remoteConnection{ctx: ctx, cancel: cancel, incoming: make(chan remoteDelivery, 8), calls: make(map[jsonrpc.ID]context.CancelFunc), queries: make(map[jsonrpc.ID]chan *jsonrpc.Response)}
+	r := &remoteConnection{ctx: ctx, cancel: cancel, incoming: make(chan remoteDelivery, 8), calls: make(map[jsonrpc.ID]*remoteCall), queries: make(map[jsonrpc.ID]chan *jsonrpc.Response)}
 	connCtx, closeCtx := context.WithCancel(context.WithoutCancel(ctx))
 	r.closeCtx = closeCtx
 	stopConnect := context.AfterFunc(ctx, closeCtx)
@@ -64,7 +94,12 @@ func connectRemote(ctx context.Context, transport mcp.Transport) (mcp.Connection
 			}
 			headers, _ := req.Context().Value(remoteHeadersKey{}).(http.Header)
 			maps.Copy(req.Header, headers)
-			return base.RoundTrip(req)
+			res, err := base.RoundTrip(req)
+			if call, ok := req.Context().Value(remoteCallKey{}).(*remoteCall); ok && err == nil {
+				call.open.Add(1)
+				res.Body = &remoteBody{ReadCloser: res.Body, call: call}
+			}
+			return res, err
 		})
 		r.client = copyTransport.HTTPClient
 		transport = copyTransport
@@ -94,7 +129,7 @@ func (r *remoteConnection) deliver(msg jsonrpc.Message, err error) {
 func (r *remoteConnection) read() {
 	for {
 		msg, err := r.Connection.Read(r.ctx)
-		var cancel context.CancelFunc
+		var call *remoteCall
 		if response, ok := msg.(*jsonrpc.Response); ok {
 			r.mu.Lock()
 			query := r.queries[response.ID]
@@ -103,7 +138,7 @@ func (r *remoteConnection) read() {
 				query <- response
 				continue
 			}
-			cancel = r.calls[response.ID]
+			call = r.calls[response.ID]
 			delete(r.calls, response.ID)
 			initialize := response.ID == r.initialize
 			if initialize {
@@ -127,8 +162,9 @@ func (r *remoteConnection) read() {
 			}
 		}
 		r.deliver(msg, err)
-		if cancel != nil {
-			cancel()
+		// A remote may keep a call's stream open after the response.
+		if call != nil && !call.release() {
+			time.AfterFunc(time.Second, call.cancel)
 		}
 		if err != nil {
 			return
@@ -198,7 +234,7 @@ func (r *remoteConnection) Write(ctx context.Context, msg jsonrpc.Message) error
 		var params mcp.CancelledParams
 		_ = json.Unmarshal(req.Params, &params)
 		id, _ := jsonrpc.MakeID(params.RequestID)
-		cancel := r.calls[id]
+		call := r.calls[id]
 		delete(r.calls, id)
 		notify := r.notifiesCancellation()
 		r.mu.Unlock()
@@ -206,8 +242,8 @@ func (r *remoteConnection) Write(ctx context.Context, msg jsonrpc.Message) error
 		if notify {
 			err = r.Connection.Write(ctx, msg)
 		}
-		if cancel != nil {
-			cancel()
+		if call != nil {
+			call.cancel()
 		}
 		return err
 	}
@@ -220,7 +256,10 @@ func (r *remoteConnection) Write(ctx context.Context, msg jsonrpc.Message) error
 		return errors.New("MCP request limit exceeded")
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	r.calls[req.ID] = cancel
+	call := &remoteCall{cancel: cancel}
+	call.open.Store(1)
+	ctx = context.WithValue(ctx, remoteCallKey{}, call)
+	r.calls[req.ID] = call
 	r.writes.Add(1)
 	r.mu.Unlock()
 	go func() {
@@ -285,12 +324,12 @@ func (r *remoteConnection) Close() error {
 		r.mu.Unlock()
 		ctx, stop := context.WithTimeout(context.WithoutCancel(r.ctx), 5*time.Second)
 		defer stop()
-		for id, cancel := range calls {
+		for id, call := range calls {
 			if notify {
 				params, _ := json.Marshal(&mcp.CancelledParams{RequestID: id.Raw()})
 				_ = r.Connection.Write(ctx, &jsonrpc.Request{Method: "notifications/cancelled", Params: params})
 			}
-			cancel()
+			call.cancel()
 		}
 		_ = r.Connection.Close()
 		r.closeCtx()
