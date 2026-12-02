@@ -214,8 +214,6 @@ func (r *remoteConnection) Write(ctx context.Context, msg jsonrpc.Message) error
 		r.mu.Unlock()
 		return errors.New("MCP request limit exceeded")
 	}
-	// The exchange outlives the response until the remote ends its stream, so
-	// only cancellation and Close end it early.
 	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	r.calls[req.ID] = cancel
 	r.writes.Add(1)

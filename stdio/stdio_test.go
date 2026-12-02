@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/holon-sh/mcp-bridge/proxy"
 	mcpbridge "github.com/holon-sh/mcp-bridge/stdio"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -291,24 +292,19 @@ func TestStdioCallStreamEnd(t *testing.T) {
 		remote       []string
 	}{
 		{"legacy", "2025-11-25", nil},
-		{"translated", "2025-11-25", []string{"2026-07-28"}},
-		{"current", "2026-07-28", nil},
+		{"translated", "2025-11-25", []string{proxy.CurrentVersion}},
+		{"current", proxy.CurrentVersion, nil},
 	} {
 		t.Run(path.name, func(t *testing.T) {
-			server := mcp.NewServer(&mcp.Implementation{Name: "echo", Version: "1"}, &mcp.ServerOptions{SupportedProtocolVersions: path.remote})
-			mcp.AddTool(server, &mcp.Tool{Name: "echo"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
-				return &mcp.CallToolResult{}, nil, nil
-			})
-			handler := modernHandler(server)
+			handler := modernHandler(mcp.NewServer(&mcp.Implementation{Name: "stream", Version: "1"}, &mcp.ServerOptions{SupportedProtocolVersions: path.remote}))
 			hungUp := make(chan bool, 1)
 			session, _ := connectClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				body, _ := io.ReadAll(r.Body)
 				r.Body = io.NopCloser(bytes.NewReader(body))
 				handler.ServeHTTP(w, r)
-				if !bytes.Contains(body, []byte(`"tools/call"`)) {
+				if !bytes.Contains(body, []byte(`"tools/list"`)) {
 					return
 				}
-				// End the call's stream a little after its response.
 				select {
 				case <-r.Context().Done():
 					hungUp <- true
@@ -316,7 +312,7 @@ func TestStdioCallStreamEnd(t *testing.T) {
 					hungUp <- false
 				}
 			}), nil, path.client)
-			if _, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "echo", Arguments: map[string]any{}}); err != nil {
+			if _, err := session.ListTools(t.Context(), nil); err != nil {
 				t.Fatal(err)
 			}
 			if <-hungUp {
