@@ -20,22 +20,20 @@ import (
 
 // WithSearch serves next's tools as three, search, describe and call, for a
 // server with more tools than a client should list. It answers tools/list and
-// calls of search and describe itself, sends a call of call to next as a call
-// of the tool it names, and passes every other request to next, a handler for
-// the current version, including a call of one of next's own tools.
+// calls of those three itself: call calls the tool it names on next, as a
+// client calling it directly would. Every other request reaches next, a handler
+// for the current version, including a call of one of next's own tools.
 //
 // It reads next's tools with each request's headers and _meta, and keeps them
 // for as long as every page of next's tools/list is public and has a ttlMs.
-// A call body larger than maxMessageBytes is rejected. Wrap the result with
+// A request body larger than maxMessageBytes is rejected. Wrap the result with
 // [WithLegacyClients] to serve 2025 clients too.
 func WithSearch(next http.Handler, maxMessageBytes int64) http.Handler {
 	s := &search{next: next}
-	own := mcp.NewStreamableHTTPHandler(s.server, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+	own := mcp.NewStreamableHTTPHandler(s.server, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, MaxRequestBodyBytes: maxMessageBytes})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch method, name, _ := proxy.ParseHeaders(r.Header, proxy.CurrentVersion); {
-		case method == proxy.MethodCallTool && name == callTool.Name:
-			s.call(w, r, maxMessageBytes)
-		case method == proxy.MethodListTools, method == proxy.MethodCallTool && (name == searchTool.Name || name == describeTool.Name):
+		case method == proxy.MethodListTools, method == proxy.MethodCallTool && slices.Contains([]string{searchTool.Name, describeTool.Name, callTool.Name}, name):
 			own.ServeHTTP(w, r)
 		default:
 			next.ServeHTTP(w, r)
@@ -63,14 +61,16 @@ var (
 
 const searchMatches = 20
 
-var schemas = mcp.NewSchemaCache()
+var (
+	schemas = mcp.NewSchemaCache()
+	id, _   = jsonrpc.MakeID(float64(0))
+)
 
 type search struct {
 	next   http.Handler
 	cached atomic.Pointer[catalog]
 }
 
-// catalog is next's tools, and until when they may be used without reading them again.
 type catalog struct {
 	tools []listedTool
 	until time.Time
@@ -100,14 +100,17 @@ type describeInput struct {
 	Names []string `json:"names" jsonschema:"tool names that search returned"`
 }
 
-// server answers r's tools/list, search or describe, reading next's tools with r's headers.
+type callInput struct {
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments,omitempty"`
+}
+
 func (s *search) server(r *http.Request) *mcp.Server {
 	server := mcp.NewServer(translate.Bridge, &mcp.ServerOptions{SupportedProtocolVersions: []string{proxy.CurrentVersion}, SchemaCache: schemas})
 	mcp.AddTool(server, &searchTool, func(ctx context.Context, request *mcp.CallToolRequest, input searchInput) (*mcp.CallToolResult, searchOutput, error) {
 		tools, err := s.list(r, request.Params.Meta)
 		return nil, searchOutput{best(tools, input.Query)}, err
 	})
-	// The output is untyped so that the definitions pass through as next listed them.
 	mcp.AddTool(server, &describeTool, func(ctx context.Context, request *mcp.CallToolRequest, input describeInput) (*mcp.CallToolResult, any, error) {
 		tools, err := s.list(r, request.Params.Meta)
 		if err != nil {
@@ -123,76 +126,64 @@ func (s *search) server(r *http.Request) *mcp.Server {
 		}
 		return nil, map[string]any{"tools": definitions}, nil
 	})
-	server.AddTool(&callTool, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		return nil, errors.New("call is sent to the tool it names")
+	mcp.AddTool(server, &callTool, func(ctx context.Context, request *mcp.CallToolRequest, input callInput) (*mcp.CallToolResult, any, error) {
+		result, err := s.call(r, request, input)
+		return result, nil, err
 	})
 	return server
 }
 
-// call sends r, a call of call, to next as a call of the tool it names, with that tool's headers.
-func (s *search) call(w http.ResponseWriter, r *http.Request, maxMessageBytes int64) {
-	message := ReadMessage(w, r, maxMessageBytes)
-	if message == nil {
-		return
+func (s *search) call(r *http.Request, request *mcp.CallToolRequest, input callInput) (*mcp.CallToolResult, error) {
+	tools, err := s.list(r, request.Params.Meta)
+	if err != nil {
+		return nil, err
 	}
-	request, issue := proxy.ParseRequest(r.Header, message, proxy.CurrentVersion)
-	var id jsonrpc.ID
-	if request.Message != nil {
-		id = request.Message.ID
+	tool, err := named(tools, input.Name)
+	if err != nil {
+		return nil, err
 	}
-	target := struct {
-		Name      string          `json:"name"`
-		Arguments json.RawMessage `json:"arguments"`
-	}{Arguments: json.RawMessage(`{}`)}
-	var tool listedTool
-	if issue == nil {
-		_ = json.Unmarshal(request.Params["arguments"], &target)
-		tools, err := s.list(r, request.Params["_meta"])
-		if err == nil {
-			tool, err = named(tools, target.Name)
-		}
-		if err != nil {
-			issue = &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: err.Error()}
-		}
+	params := *request.Params
+	params.Name, params.Arguments = tool.Name, input.Arguments
+	encoded, _ := json.Marshal(params)
+	call := &jsonrpc.Request{ID: id, Method: proxy.MethodCallTool, Params: encoded}
+	forwarded := currentRequest(r.Context(), r, call)
+	if err := proxy.SetToolHeaders(forwarded.Header, call, tool.InputSchema); err != nil {
+		return nil, err
 	}
-	if issue != nil {
-		WriteError(w, http.StatusBadRequest, id, issue)
-		return
+	reply, err := s.send(forwarded)
+	if err != nil {
+		return nil, err
 	}
-	request.Params["name"], _ = json.Marshal(tool.Name)
-	request.Params["arguments"] = target.Arguments
-	request.Message.Params, _ = json.Marshal(request.Params)
-	r = currentRequest(r.Context(), r, request.Message)
-	if err := proxy.SetToolHeaders(r.Header, request.Message, tool.InputSchema); err != nil {
-		writeHeaderError(w, id, err)
-		return
-	}
-	s.next.ServeHTTP(w, r)
+	result := &mcp.CallToolResult{}
+	return result, json.Unmarshal(reply, result)
 }
 
-// list is next's tools, read with r's headers and meta unless the last ones read are still fresh.
+func (s *search) send(request *http.Request) (json.RawMessage, error) {
+	response := httptest.NewRecorder()
+	s.next.ServeHTTP(response, request)
+	reply := recordedReply(response)
+	switch {
+	case reply == nil:
+		return nil, errors.New(request.Header.Get(proxy.HeaderMethod) + " answered HTTP " + http.StatusText(response.Code))
+	case reply.Error != nil:
+		return nil, reply.Error
+	}
+	return reply.Result, nil
+}
+
 func (s *search) list(r *http.Request, meta any) ([]listedTool, error) {
 	if cached := s.cached.Load(); cached != nil && time.Now().Before(cached.until) {
 		return cached.tools, nil
 	}
 	params, _ := json.Marshal(map[string]any{"_meta": meta})
-	id, _ := jsonrpc.MakeID(float64(0))
 	ttl, public := time.Duration(1<<63-1), true
 	var tools []listedTool
 	for page, err := range proxy.Pages[json.RawMessage](r.Context(), proxy.MethodListTools, "tools", params, func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
-		response := httptest.NewRecorder()
-		s.next.ServeHTTP(response, currentRequest(ctx, r, &jsonrpc.Request{ID: id, Method: method, Params: params}))
-		reply := recordedReply(response)
-		switch {
-		case reply == nil:
-			return nil, errors.New("the server answered tools/list with HTTP " + http.StatusText(response.Code))
-		case reply.Error != nil:
-			return nil, reply.Error
-		}
+		result, err := s.send(currentRequest(ctx, r, &jsonrpc.Request{ID: id, Method: method, Params: params}))
 		var cacheable mcp.Cacheable
-		_ = json.Unmarshal(reply.Result, &cacheable)
+		_ = json.Unmarshal(result, &cacheable)
 		ttl, public = min(ttl, time.Duration(cacheable.TTLMs)*time.Millisecond), public && cacheable.CacheScope != "private"
-		return reply.Result, nil
+		return result, err
 	}) {
 		if err != nil {
 			return nil, err
@@ -219,8 +210,6 @@ func named(tools []listedTool, name string) (listedTool, error) {
 	return tools[i], nil
 }
 
-// best is the tools whose name, title or description contains every word of query: those whose name and title hold
-// more of the words first, and then those whose name and title are shorter, which are the more specific.
 func best(tools []listedTool, query string) []match {
 	type scored struct {
 		match
