@@ -230,3 +230,121 @@ func TestHeaderEncoding(t *testing.T) {
 		}
 	}
 }
+
+// catalog serves a tools/list of one tool a page and counts its listings.
+type catalog struct {
+	tools    []map[string]any
+	hints    map[string]any
+	lists    int
+	onListed func()
+}
+
+func (c *catalog) request(_ context.Context, _ string, params json.RawMessage) (json.RawMessage, error) {
+	var request struct {
+		Cursor string `json:"cursor"`
+	}
+	_ = json.Unmarshal(params, &request)
+	page, _ := strconv.Atoi(request.Cursor)
+	if page == 0 {
+		c.lists++
+	}
+	result := maps.Clone(c.hints)
+	if result == nil {
+		result = map[string]any{}
+	}
+	result["tools"] = c.tools[page : page+1]
+	if page+1 < len(c.tools) {
+		result["nextCursor"] = strconv.Itoa(page + 1)
+	} else if c.onListed != nil {
+		c.onListed()
+	}
+	return json.Marshal(result)
+}
+
+func regionTool(name, header string) map[string]any {
+	region := map[string]any{"type": "string"}
+	if header != "" {
+		region["x-mcp-header"] = header
+	}
+	return map[string]any{"name": name, "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"options": map[string]any{"type": "object", "properties": map[string]any{"region": region}}}}}
+}
+
+func TestToolHeaders(t *testing.T) {
+	matching, mismatched := http.Header{"Mcp-Param-Region": {"eu"}}, http.Header{"Mcp-Param-Region": {"us"}}
+	setup := func(subscribed bool, hints map[string]any) (*proxy.ToolHeaders, *catalog, func(tool string, headers http.Header, lists int, rejected bool)) {
+		tools := &proxy.ToolHeaders{}
+		tools.SetSubscribed(subscribed)
+		upstream := &catalog{tools: []map[string]any{regionTool("echo", ""), regionTool("region", "Region")}, hints: hints}
+		return tools, upstream, func(tool string, headers http.Header, lists int, rejected bool) {
+			t.Helper()
+			call := proxy.Request{Message: &jsonrpc.Request{Method: "tools/call"}, Name: tool, Params: map[string]json.RawMessage{"arguments": json.RawMessage(`{"options":{"region":"eu"}}`)}}
+			err := tools.Validate(t.Context(), headers, call, upstream.request)
+			var wire *jsonrpc.Error
+			if mismatch := errors.As(err, &wire) && wire.Code == mcp.CodeHeaderMismatch; mismatch != rejected || !mismatch && err != nil {
+				t.Fatalf("%s with %v: %v, want rejected %t", tool, headers, err, rejected)
+			}
+			if upstream.lists != lists {
+				t.Fatalf("%s with %v: %d listings, want %d", tool, headers, upstream.lists, lists)
+			}
+		}
+	}
+	t.Run("kept while subscribed", func(t *testing.T) {
+		tools, _, check := setup(true, nil)
+		check("region", matching, 1, false)
+		check("region", matching, 1, false)
+		check("echo", nil, 1, false)
+		tools.Changed()
+		check("region", matching, 2, false)
+		tools.SetSubscribed(false)
+		check("region", matching, 3, false)
+		check("region", matching, 4, false)
+	})
+	t.Run("mismatch lists again", func(t *testing.T) {
+		_, upstream, check := setup(true, nil)
+		check("region", matching, 1, false)
+		check("region", mismatched, 2, true)
+		check("region", nil, 3, true)
+		// The server dropped the header without a list change notification.
+		upstream.tools[1] = regionTool("region", "")
+		check("region", nil, 4, false)
+		check("region", nil, 4, false)
+	})
+	t.Run("new tool lists again", func(t *testing.T) {
+		_, upstream, check := setup(true, nil)
+		check("region", matching, 1, false)
+		upstream.tools = append(upstream.tools, regionTool("zone", "Zone"))
+		check("zone", matching, 2, true)
+		check("zone", http.Header{"Mcp-Param-Zone": {"eu"}}, 2, false)
+		check("unlisted", nil, 3, false)
+		check("unlisted", nil, 4, false)
+	})
+	t.Run("change during listing", func(t *testing.T) {
+		tools, upstream, check := setup(true, nil)
+		upstream.onListed = tools.Changed
+		check("region", matching, 1, false)
+		upstream.onListed = nil
+		check("region", matching, 2, false)
+		check("region", matching, 2, false)
+	})
+	for _, test := range []struct {
+		name       string
+		subscribed bool
+		hints      map[string]any
+		kept       bool
+	}{
+		{"unsubscribed without ttl", false, nil, false},
+		{"unsubscribed with ttl", false, map[string]any{"ttlMs": 60000, "cacheScope": "public"}, true},
+		{"private", true, map[string]any{"ttlMs": 60000, "cacheScope": "private"}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, _, check := setup(test.subscribed, test.hints)
+			check("region", matching, 1, false)
+			lists := 2
+			if test.kept {
+				lists = 1
+			}
+			check("region", matching, lists, false)
+			check("region", mismatched, lists+1, true)
+		})
+	}
+}

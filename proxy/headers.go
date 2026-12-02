@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -47,17 +49,7 @@ type headerArgument struct {
 // the called tool's input schema. request sends the tools/list requests that
 // find the tool. It returns nil if the tool is not listed.
 func toolArguments(ctx context.Context, call Request, request func(context.Context, string, json.RawMessage) (json.RawMessage, error)) ([]headerArgument, error) {
-	meta := maps.Clone(call.Meta)
-	delete(meta, "progressToken")
-	raw, _ := json.Marshal(map[string]any{"_meta": meta})
-	pageCount := 0
-	for tools, err := range Pages[map[string]json.RawMessage](ctx, MethodListTools, "tools", raw, func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
-		if pageCount == 100 {
-			return nil, errors.New("upstream tool pagination limit exceeded")
-		}
-		pageCount++
-		return request(ctx, method, params)
-	}) {
+	for tools, err := range toolPages(ctx, call, request) {
 		if err != nil {
 			return nil, err
 		}
@@ -71,10 +63,60 @@ func toolArguments(ctx context.Context, call Request, request func(context.Conte
 	return nil, nil
 }
 
+// toolPages lists the tools of the server a tools/call is for, with the
+// call's _meta except its progress token. It fails after 100 pages.
+func toolPages(ctx context.Context, call Request, request func(context.Context, string, json.RawMessage) (json.RawMessage, error)) iter.Seq2[[]map[string]json.RawMessage, error] {
+	meta := maps.Clone(call.Meta)
+	delete(meta, "progressToken")
+	raw, _ := json.Marshal(map[string]any{"_meta": meta})
+	pageCount := 0
+	return Pages[map[string]json.RawMessage](ctx, MethodListTools, "tools", raw, func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
+		if pageCount == 100 {
+			return nil, errors.New("upstream tool pagination limit exceeded")
+		}
+		pageCount++
+		return request(ctx, method, params)
+	})
+}
+
 func schemaArguments(inputSchema, rawArguments json.RawMessage) ([]headerArgument, error) {
+	return parseSchema(inputSchema).arguments(rawArguments)
+}
+
+// toolSchema holds the properties of a tool's input schema that are, or
+// contain, header arguments, or the error that parsing the schema returned.
+type toolSchema struct {
+	properties map[string]headerProperty
+	err        error
+}
+
+func parseSchema(inputSchema json.RawMessage) toolSchema {
 	var schema headerProperty
 	if err := json.Unmarshal(inputSchema, &schema); err != nil {
-		return nil, err
+		return toolSchema{err: err}
+	}
+	return toolSchema{properties: headerProperties(schema.Properties)}
+}
+
+// headerProperties returns the properties that are or contain header arguments.
+func headerProperties(properties map[string]headerProperty) map[string]headerProperty {
+	var kept map[string]headerProperty
+	for name, property := range properties {
+		property.Properties = headerProperties(property.Properties)
+		if property.Header != "" || property.Properties != nil {
+			if kept == nil {
+				kept = map[string]headerProperty{}
+			}
+			kept[name] = property
+		}
+	}
+	return kept
+}
+
+// arguments returns the header arguments of a call of the tool with rawArguments.
+func (s toolSchema) arguments(rawArguments json.RawMessage) ([]headerArgument, error) {
+	if s.err != nil || s.properties == nil {
+		return nil, s.err
 	}
 	var arguments map[string]any
 	_ = json.Unmarshal(rawArguments, &arguments)
@@ -90,7 +132,7 @@ func schemaArguments(inputSchema, rawArguments json.RawMessage) ([]headerArgumen
 			collect(property.Properties, nested)
 		}
 	}
-	collect(schema.Properties, arguments)
+	collect(s.properties, arguments)
 	return headers, nil
 }
 
@@ -161,6 +203,8 @@ func EncodeHeader(text string) string {
 // header-mismatch error for a missing, duplicate or invalid argument header,
 // and ignores unrelated headers.
 //
+// It lists the tools for every call; [ToolHeaders] keeps a listing between calls.
+//
 // [x-mcp-header]: https://modelcontextprotocol.io/specification/2026-07-28/server/tools#x-mcp-header
 func ValidateArgumentHeaders(ctx context.Context, headers http.Header, call Request, request func(context.Context, string, json.RawMessage) (json.RawMessage, error)) error {
 	if call.Message.Method != MethodCallTool {
@@ -170,6 +214,132 @@ func ValidateArgumentHeaders(ctx context.Context, headers http.Header, call Requ
 	if err != nil {
 		return err
 	}
+	return checkArguments(headers, arguments)
+}
+
+// ToolHeaders checks the argument headers of calls as [ValidateArgumentHeaders]
+// does, keeping the tool listing it reads between calls when it may. The zero
+// value is ready to use, and a ToolHeaders is safe for concurrent use.
+//
+// A listing is kept only if no page of it has the private [cacheScope], and
+// only for its shortest ttlMs or, if it was read while subscribed, until
+// Changed or SetSubscribed is called. A call of a tool the kept listing does
+// not name, or whose headers do not match it, lists the tools again: the
+// tool may be new, or its schema may have changed.
+//
+// [cacheScope]: https://modelcontextprotocol.io/specification/2026-07-28/server/utilities/caching
+type ToolHeaders struct {
+	mu         sync.Mutex
+	generation uint64
+	subscribed bool
+	tools      map[string]toolSchema // nil when no listing is kept
+	until      time.Time             // zero to keep the listing until it changes
+}
+
+// Validate checks call as [ValidateArgumentHeaders] does, sending tools/list
+// requests with request only if it cannot use the kept listing.
+func (t *ToolHeaders) Validate(ctx context.Context, headers http.Header, call Request, request func(context.Context, string, json.RawMessage) (json.RawMessage, error)) error {
+	if call.Message.Method != MethodCallTool {
+		return nil
+	}
+	if schema, ok := t.kept(call.Name); ok {
+		if arguments, err := schema.arguments(call.Params["arguments"]); err == nil && checkArguments(headers, arguments) == nil {
+			return nil
+		}
+	}
+	schema, err := t.list(ctx, call, request)
+	if err != nil {
+		return err
+	}
+	arguments, err := schema.arguments(call.Params["arguments"])
+	if err != nil {
+		return err
+	}
+	return checkArguments(headers, arguments)
+}
+
+// Changed discards the kept listing. Call it when the server sends
+// notifications/tools/list_changed.
+func (t *ToolHeaders) Changed() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.generation++
+	t.tools = nil
+}
+
+// SetSubscribed records whether every change to the server's tools reaches
+// Changed, which lets a listing be kept past its ttlMs, and discards the kept
+// listing. A server sends notifications/tools/list_changed only to a client
+// whose subscriptions/listen stream asked for them, or, before MCP 2026-07-28,
+// to a client of a server that declares the tools listChanged capability.
+func (t *ToolHeaders) SetSubscribed(subscribed bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.generation++
+	t.tools, t.subscribed = nil, subscribed
+}
+
+// kept returns the schema of the named tool from the kept listing, and whether
+// the listing names it.
+func (t *ToolHeaders) kept(name string) (toolSchema, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.tools == nil || !t.until.IsZero() && !time.Now().Before(t.until) {
+		return toolSchema{}, false
+	}
+	schema, ok := t.tools[name]
+	return schema, ok
+}
+
+// list lists the tools for call, keeps the listing if it may, and returns the
+// schema of the called tool, which is empty if the tool is not listed.
+func (t *ToolHeaders) list(ctx context.Context, call Request, request func(context.Context, string, json.RawMessage) (json.RawMessage, error)) (toolSchema, error) {
+	t.mu.Lock()
+	generation, subscribed := t.generation, t.subscribed
+	t.mu.Unlock()
+	ttl, public := time.Duration(math.MaxInt64), true
+	keep := func() bool { return public && (subscribed || ttl > 0) }
+	schemas := map[string]json.RawMessage{}
+	for tools, err := range toolPages(ctx, call, func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
+		result, err := request(ctx, method, params)
+		var hints mcp.Cacheable
+		_ = json.Unmarshal(result, &hints)
+		ttl, public = min(ttl, time.Duration(hints.TTLMs)*time.Millisecond), public && hints.CacheScope != "private"
+		return result, err
+	}) {
+		if err != nil {
+			return toolSchema{}, err
+		}
+		for _, tool := range tools {
+			var name string
+			_ = json.Unmarshal(tool["name"], &name)
+			if _, seen := schemas[name]; !seen {
+				schemas[name] = tool["inputSchema"]
+			}
+		}
+		if schema, found := schemas[call.Name]; found && !keep() {
+			return parseSchema(schema), nil
+		}
+	}
+	if !keep() {
+		return toolSchema{}, nil
+	}
+	parsed := make(map[string]toolSchema, len(schemas))
+	for name, schema := range schemas {
+		parsed[name] = parseSchema(schema)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.generation == generation {
+		t.tools, t.until = parsed, time.Time{}
+		if !subscribed {
+			t.until = time.Now().Add(ttl)
+		}
+	}
+	return parsed[call.Name], nil
+}
+
+func checkArguments(headers http.Header, arguments []headerArgument) error {
 	for _, argument := range arguments {
 		name, value := argument.name, argument.value
 		if value == nil {
@@ -286,7 +456,7 @@ type Request struct {
 
 // ParseRequest parses an MCP request for an intermediary, checking it against
 // its headers as [server validation] requires. [x-mcp-header] arguments are
-// checked by [ValidateArgumentHeaders].
+// checked by [ValidateArgumentHeaders] or [ToolHeaders].
 //
 // On failure it returns the protocol error to answer with, and a Request
 // holding as much of the message as it could parse, so the answer can carry

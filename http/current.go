@@ -42,6 +42,17 @@ type currentBridge struct {
 
 	// discovery answers server/discover for a process that predates it.
 	discovery json.RawMessage
+
+	// tools keeps the process's tool listing for checking argument headers.
+	// While watching, the bridge holds its own subscriptions/listen stream for
+	// tool list changes; see watchTools.
+	tools    proxy.ToolHeaders
+	watching bool
+	// listenEnds counts the subscriptions/listen calls that have ended, and
+	// draining holds those the bridge cancelled until the process answers them.
+	listenEnds int
+	draining   map[string]*time.Timer
+	listenWake chan struct{}
 }
 
 type call struct {
@@ -50,6 +61,7 @@ type call struct {
 	progress  json.RawMessage
 	messages  chan delivery
 	completed bool
+	listen    bool
 }
 
 type delivery struct {
@@ -62,7 +74,7 @@ func startCurrent(ctx context.Context, cmd *exec.Cmd, pinned bool) (*currentBrid
 	if err != nil {
 		return nil, err
 	}
-	b := &currentBridge{conn: conn, pinned: pinned, log: conn.log, pending: map[string]*call{}, stopping: make(chan struct{}), done: make(chan struct{})}
+	b := &currentBridge{conn: conn, pinned: pinned, log: conn.log, pending: map[string]*call{}, stopping: make(chan struct{}), done: make(chan struct{}), draining: map[string]*time.Timer{}, listenWake: make(chan struct{}, 1)}
 	go b.read()
 	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -80,6 +92,12 @@ func startCurrent(ctx context.Context, cmd *exec.Cmd, pinned bool) (*currentBrid
 		if err == nil && !slices.Contains(discovered.SupportedVersions, ProtocolVersion) {
 			err = proxy.UnsupportedVersion(ProtocolVersion, discovered.SupportedVersions)
 		}
+		if err == nil && listsChanges(discovered.Capabilities) {
+			b.mu.Lock()
+			b.watching = true
+			b.mu.Unlock()
+			go b.watchTools()
+		}
 	}
 	if err != nil {
 		b.stop(err)
@@ -87,6 +105,130 @@ func startCurrent(ctx context.Context, cmd *exec.Cmd, pinned bool) (*currentBrid
 		return nil, fmt.Errorf("discover MCP server: %w", err)
 	}
 	return b, nil
+}
+
+func listsChanges(capabilities *mcp.ServerCapabilities) bool {
+	return capabilities != nil && capabilities.Tools != nil && capabilities.Tools.ListChanged
+}
+
+// drainTimeout is how long the bridge waits for the process to answer a
+// subscriptions/listen it cancelled. Go SDK servers answer at once; others may
+// never answer a cancelled request.
+const drainTimeout = 5 * time.Second
+
+// watchTools keeps a subscriptions/listen stream open for the process's tool
+// list changes, so that b.tools can keep a listing until the list changes.
+//
+// Go SDK servers hold one such subscription per connection, and the bridge's
+// clients share its connection: a later listen replaces the subscription, its
+// end removes it, and before SDK v1.9.0 the end of any listen removes them all.
+// So the bridge trusts its own listen only until any listen ends. Then it
+// cancels its listen and, once the process has answered every listen the
+// bridge cancelled, listens again.
+func (b *currentBridge) watchTools() {
+	params, _ := json.Marshal(&mcp.SubscriptionsListenParams{Meta: clientMeta(), Notifications: &mcp.NotificationSubscriptions{ToolsListChanged: true}})
+	for b.drained() {
+		b.mu.Lock()
+		ends := b.listenEnds
+		b.mu.Unlock()
+		request := proxy.Request{Message: &jsonrpc.Request{Method: "subscriptions/listen"}}
+		_ = json.Unmarshal(params, &request.Params)
+		c, err := b.begin(context.Background(), request, nil)
+		if err != nil {
+			select {
+			case <-time.After(time.Second):
+				continue
+			case <-b.stopping:
+				return
+			}
+		}
+		again := b.watch(c, ends)
+		b.finish(c, true)
+		if !again {
+			return
+		}
+	}
+}
+
+// watch reads c, the bridge's own listen, until a listen ends after ends were
+// counted, and reports whether to listen again. It reports false if the
+// process ends c or declines tool list changes.
+func (b *currentBridge) watch(c *call, ends int) bool {
+	for {
+		select {
+		case d := <-c.messages:
+			b.mu.Lock()
+			b.queued -= d.size
+			b.mu.Unlock()
+			message, ok := d.message.(*jsonrpc.Request)
+			if !ok {
+				return false
+			}
+			if message.Method == "notifications/subscriptions/acknowledged" {
+				var acknowledged mcp.SubscriptionsAcknowledgedParams
+				if json.Unmarshal(message.Params, &acknowledged) != nil || !acknowledged.Notifications.ToolsListChanged {
+					return false
+				}
+				b.mu.Lock()
+				if b.listenEnds == ends {
+					b.tools.SetSubscribed(true)
+				}
+				b.mu.Unlock()
+			}
+		case <-b.listenWake:
+		case <-b.stopping:
+			return false
+		}
+		b.mu.Lock()
+		ended := b.listenEnds != ends
+		b.mu.Unlock()
+		if ended {
+			return true
+		}
+	}
+}
+
+// drained waits until the process has answered, or drainTimeout has passed
+// for, every listen the bridge cancelled. It reports false if the bridge stops.
+func (b *currentBridge) drained() bool {
+	for {
+		b.mu.Lock()
+		draining := len(b.draining)
+		b.mu.Unlock()
+		if draining == 0 {
+			return true
+		}
+		select {
+		case <-b.listenWake:
+		case <-b.stopping:
+			return false
+		}
+	}
+}
+
+// complete records that the process answered or cancelled c. b.mu must be held.
+func (b *currentBridge) complete(c *call) {
+	if c.listen && !c.completed {
+		b.listenEnded()
+	}
+	c.completed = true
+}
+
+// listenEnded records the end of a subscriptions/listen, which may end the
+// bridge's subscription. b.mu must be held.
+func (b *currentBridge) listenEnded() {
+	b.listenEnds++
+	if b.watching {
+		b.tools.SetSubscribed(false)
+	}
+	b.wakeListen()
+}
+
+func (b *currentBridge) wakeListen() {
+	select {
+	case b.listenWake <- struct{}{}:
+	default:
+	}
 }
 
 // initialize starts a legacy session with the process and records the discovery
@@ -104,6 +246,8 @@ func (b *currentBridge) initialize(ctx context.Context) error {
 	}
 	var initialized mcp.InitializeResult
 	_ = json.Unmarshal(result, &initialized)
+	// Before MCP 2026-07-28, a server that lists changes notifies every client.
+	b.tools.SetSubscribed(listsChanges(initialized.Capabilities))
 	b.discovery, _ = json.Marshal(&mcp.DiscoverResult{
 		SupportedVersions: []string{ProtocolVersion},
 		Capabilities:      translate.Capabilities(initialized.Capabilities),
@@ -155,7 +299,7 @@ var traceContextKeys = []string{"traceparent", "tracestate", "baggage"}
 // serves, or nil for the bridge's own requests.
 func (b *currentBridge) begin(ctx context.Context, request proxy.Request, header http.Header) (*call, error) {
 	req, params, meta := request.Message, request.Params, request.Meta
-	c := &call{id: rand.Text(), original: req.ID, progress: meta["progressToken"], messages: make(chan delivery, 8)}
+	c := &call{id: rand.Text(), original: req.ID, progress: meta["progressToken"], messages: make(chan delivery, 8), listen: req.Method == "subscriptions/listen"}
 	if c.progress != nil {
 		meta["progressToken"], _ = json.Marshal(c.id)
 		params["_meta"], _ = json.Marshal(meta)
@@ -199,6 +343,18 @@ func (b *currentBridge) begin(ctx context.Context, request proxy.Request, header
 func (b *currentBridge) finish(c *call, cancel bool) {
 	b.mu.Lock()
 	cancel = cancel && !c.completed
+	if c.listen && !c.completed {
+		b.listenEnded()
+		if cancel {
+			id := c.id
+			b.draining[id] = time.AfterFunc(drainTimeout, func() {
+				b.mu.Lock()
+				delete(b.draining, id)
+				b.mu.Unlock()
+				b.wakeListen()
+			})
+		}
+	}
 	delete(b.pending, c.id)
 	for {
 		select {
@@ -274,7 +430,12 @@ func (b *currentBridge) route(msg jsonrpc.Message) {
 		c = b.pending[id]
 		if c != nil {
 			message.ID = c.original
-			c.completed = true
+			b.complete(c)
+		} else if timer := b.draining[id]; timer != nil {
+			timer.Stop()
+			delete(b.draining, id)
+			b.wakeListen()
+			return
 		}
 		if result := translate.Result(message.Result); result != nil {
 			message.Result = result
@@ -298,7 +459,7 @@ func (b *currentBridge) route(msg jsonrpc.Message) {
 			c = b.pending[id]
 			if c != nil {
 				params["requestId"], _ = json.Marshal(c.original.Raw())
-				c.completed = true
+				b.complete(c)
 			}
 		default:
 			_ = json.Unmarshal(meta[mcp.MetaKeySubscriptionID], &id)
@@ -309,6 +470,13 @@ func (b *currentBridge) route(msg jsonrpc.Message) {
 			}
 		}
 		message.Params, _ = json.Marshal(params)
+		// The bridge reads every tool list change, whichever listen it is for.
+		if message.Method == "notifications/tools/list_changed" {
+			b.tools.Changed()
+			if c == nil {
+				return
+			}
+		}
 	}
 	if c == nil {
 		_, _ = fmt.Fprintln(b.log, "mcp-bridge: discarded uncorrelated upstream message")
