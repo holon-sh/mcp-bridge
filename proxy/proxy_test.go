@@ -57,6 +57,7 @@ func TestParseRequest(t *testing.T) {
 		{name: "task poll", method: "tasks/get", params: named("taskId", "t1"), headers: http.Header{"Mcp-Name": {"t1"}}, want: "t1"},
 		{name: "task update", method: "tasks/update", params: named("taskId", "t1"), headers: http.Header{"Mcp-Name": {"t1"}}, want: "t1"},
 		{name: "task cancellation", method: "tasks/cancel", params: named("taskId", "t1"), headers: http.Header{"Mcp-Name": {"t1"}}, want: "t1"},
+		{name: "event stream", method: "events/stream", params: named("name", "board.changed"), headers: http.Header{"Mcp-Name": {"board.changed"}}, want: "board.changed"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			method := cmp.Or(test.method, "tools/list")

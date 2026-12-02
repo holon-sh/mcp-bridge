@@ -91,6 +91,9 @@ func TestLegacyClientsEvents(t *testing.T) {
 		case "server/discover":
 			io.WriteString(w, `data: {"jsonrpc":"2.0","id":1,"result":{"supportedVersions":["2026-07-28"],"capabilities":{"events":{"listChanged":true},"extensions":{"io.modelcontextprotocol/events":{"listChanged":true}}}}}`+"\n\n")
 		case "events/stream":
+			if name := r.Header.Get("Mcp-Name"); name != "board.changed" {
+				t.Errorf("Mcp-Name = %q", name)
+			}
 			io.WriteString(w, `data: {"jsonrpc":"2.0","method":"notifications/events/active","params":{"cursor":null}}`+"\n\n")
 			w.(http.Flusher).Flush()
 			<-r.Context().Done()
