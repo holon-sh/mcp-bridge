@@ -33,7 +33,9 @@ func newConnectCommand(input io.ReadCloser, output io.WriteCloser) *cobra.Comman
 				}
 				values.Add(strings.TrimSpace(name), strings.TrimSpace(content))
 			}
-			client := &http.Client{Transport: headerTransport{headers: values}, CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			base := http.DefaultTransport.(*http.Transport).Clone()
+			base.MaxIdleConnsPerHost = proxy.MaxRequests
+			client := &http.Client{Transport: headerTransport{base, values}, CheckRedirect: func(r *http.Request, via []*http.Request) error {
 				if len(via) >= 10 {
 					return errors.New("too many remote redirects")
 				}
@@ -55,10 +57,13 @@ func newConnectCommand(input io.ReadCloser, output io.WriteCloser) *cobra.Comman
 	return command
 }
 
-type headerTransport struct{ headers http.Header }
+type headerTransport struct {
+	base    http.RoundTripper
+	headers http.Header
+}
 
 func (t headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
 	maps.Copy(r.Header, t.headers.Clone())
-	return http.DefaultTransport.RoundTrip(r)
+	return t.base.RoundTrip(r)
 }
