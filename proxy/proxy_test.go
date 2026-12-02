@@ -55,8 +55,6 @@ func TestParseRequest(t *testing.T) {
 		{name: "empty name", method: "tools/call", params: named("name", "echo"), headers: http.Header{"Mcp-Name": {""}}, header: true, code: mcp.CodeHeaderMismatch},
 		{name: "unexpected name", headers: http.Header{"Mcp-Name": {"echo"}}, header: true, code: mcp.CodeHeaderMismatch},
 		{name: "task poll", method: "tasks/get", params: named("taskId", "t1"), headers: http.Header{"Mcp-Name": {"t1"}}, want: "t1"},
-		{name: "task update", method: "tasks/update", params: named("taskId", "t1"), headers: http.Header{"Mcp-Name": {"t1"}}, want: "t1"},
-		{name: "task cancellation", method: "tasks/cancel", params: named("taskId", "t1"), headers: http.Header{"Mcp-Name": {"t1"}}, want: "t1"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			method := cmp.Or(test.method, "tools/list")

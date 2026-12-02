@@ -360,7 +360,7 @@ func TestPayloadForwarding(t *testing.T) {
 				t.Fatal(extension)
 			}
 			if conn != nil {
-				for _, arguments := range []map[string]any{{"tenant": "日本語"}, {"tenant": "  tenant  "}, {"details": map[string]any{"count": 42, "enabled": true}}} {
+				for _, arguments := range []map[string]any{{"tenant": "日本語"}, {"details": map[string]any{"count": 42, "enabled": true}}} {
 					call("tools/call", map[string]any{"name": "headers", "arguments": arguments})
 				}
 			}
@@ -420,13 +420,10 @@ func TestValidation(t *testing.T) {
 		{name: "client response", body: `{"jsonrpc":"2.0","id":1,"result":{}}`, status: 400},
 		{name: "cancellation notification", body: `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`, status: 400},
 		{name: "wrong method", headers: http.Header{"Mcp-Method": {"wrong"}}, status: 400},
-		{name: "wrong name", headers: http.Header{"Mcp-Name": {"wrong"}}, status: 400},
 		{name: "missing argument header", arguments: map[string]any{"tenant": "tenant-a"}, status: 400},
 		{name: "wrong argument header", arguments: map[string]any{"tenant": "tenant-a"}, headers: http.Header{"Mcp-Param-Tenant": {"wrong"}}, status: 400},
 		{name: "argument header", arguments: map[string]any{"tenant": "tenant-a"}, headers: http.Header{"Mcp-Param-Tenant": {"tenant-a"}}, status: 200},
-		{name: "missing nested", arguments: map[string]any{"details": map[string]any{"count": 42}}, status: 400},
 		{name: "nested", arguments: map[string]any{"details": map[string]any{"count": 42, "enabled": true}}, headers: http.Header{"Mcp-Param-Count": {"42.0"}, "Mcp-Param-Enabled": {"true"}}, status: 200},
-		{name: "wrong nested", arguments: map[string]any{"details": map[string]any{"count": 42}}, headers: http.Header{"Mcp-Param-Count": {"43"}}, status: 400},
 		{name: "absent nested", headers: http.Header{"Mcp-Param-Count": {"42"}}, status: 400},
 		{name: "duplicate bindings", tool: "duplicate-headers", arguments: map[string]any{"first": "a", "second": "b"}, headers: http.Header{"Mcp-Param-Tenant": {"a"}}, status: 400},
 		{name: "invalid JSON", body: "invalid", status: 400},

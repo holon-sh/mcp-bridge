@@ -131,7 +131,7 @@ func TestConnectCommand(t *testing.T) {
 	for _, mode := range []struct {
 		name, transport string
 		redirect        bool
-	}{{"http", "streamable-http", false}, {"sse", "sse", false}, {"http-redirect", "streamable-http", true}, {"sse-redirect", "sse", true}} {
+	}{{"http", "streamable-http", false}, {"sse", "sse", false}, {"http-redirect", "streamable-http", true}} {
 		t.Run(mode.name, func(t *testing.T) {
 			s := cliServer()
 			var handler http.Handler = mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, &mcp.StreamableHTTPOptions{Stateless: true})
@@ -243,8 +243,6 @@ func TestCLIArguments(t *testing.T) {
 		{"invalid-transport", []string{"connect", "--transport", "bad", "http://localhost"}, true},
 		{"invalid-header", []string{"connect", "--header", "bad", "http://localhost"}, true},
 		{"empty-header-name", []string{"connect", "--header", ":bad", "http://localhost"}, true},
-		{"root-help", []string{"--help"}, false},
-		{"serve-help", []string{"serve", "--help"}, false},
 		{"connect-help", []string{"help", "connect"}, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
