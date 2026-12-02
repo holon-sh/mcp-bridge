@@ -30,13 +30,13 @@ import (
 // [WithLegacyClients] to serve 2025 clients too.
 func WithSearch(next http.Handler, maxMessageBytes int64) http.Handler {
 	s := &search{next: next}
-	own := mcp.NewStreamableHTTPHandler(s.server, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+	s.own = mcp.NewStreamableHTTPHandler(s.server, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch method, name, _ := proxy.ParseHeaders(r.Header, proxy.CurrentVersion); {
 		case method == proxy.MethodCallTool && name == callTool.Name:
 			s.call(w, r, maxMessageBytes)
 		case method == proxy.MethodListTools, method == proxy.MethodCallTool && (name == searchTool.Name || name == describeTool.Name):
-			own.ServeHTTP(w, r)
+			s.own.ServeHTTP(w, r)
 		default:
 			next.ServeHTTP(w, r)
 		}
@@ -67,6 +67,7 @@ var schemas = mcp.NewSchemaCache()
 
 type search struct {
 	next   http.Handler
+	own    http.Handler
 	cached atomic.Pointer[catalog]
 }
 
@@ -123,8 +124,21 @@ func (s *search) server(r *http.Request) *mcp.Server {
 		}
 		return nil, map[string]any{"tools": definitions}, nil
 	})
-	server.AddTool(&callTool, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		return nil, errors.New("call is sent to the tool it names")
+	// A call reaches this server only when it names no tool it can send to, so it answers with why, as a tool error the
+	// model can act on.
+	server.AddTool(&callTool, func(_ context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var input struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(request.Params.Arguments, &input)
+		tools, err := s.list(r, request.Params.Meta)
+		if err == nil {
+			_, err = named(tools, input.Name)
+		}
+		if err == nil {
+			err = errors.New("could not call " + input.Name)
+		}
+		return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}}}, nil
 	})
 	return server
 }
@@ -152,7 +166,8 @@ func (s *search) call(w http.ResponseWriter, r *http.Request, maxMessageBytes in
 			tool, err = named(tools, target.Name)
 		}
 		if err != nil {
-			issue = &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: err.Error()}
+			s.own.ServeHTTP(w, r)
+			return
 		}
 	}
 	if issue != nil {

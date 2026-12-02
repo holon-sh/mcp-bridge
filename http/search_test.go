@@ -3,7 +3,6 @@ package mcphttp_test
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -12,7 +11,6 @@ import (
 
 	mcphttp "github.com/holon-sh/mcp-bridge/http"
 	"github.com/holon-sh/mcp-bridge/proxy"
-	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -23,8 +21,8 @@ func TestSearch(t *testing.T) {
 		lists int64
 	}{
 		{"a public list with a lifetime is read once", mcp.Cacheable{TTLMs: 60000}, 1},
-		{"a private list is read for each request", mcp.Cacheable{TTLMs: 60000, CacheScope: "private"}, 5},
-		{"a list without a lifetime is read for each request", mcp.Cacheable{}, 5},
+		{"a private list is read for each request", mcp.Cacheable{TTLMs: 60000, CacheScope: "private"}, 6},
+		{"a list without a lifetime is read for each request", mcp.Cacheable{}, 6},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			server := mcp.NewServer(&mcp.Implementation{Name: "shop", Version: "1"}, &mcp.ServerOptions{
@@ -99,9 +97,9 @@ func TestSearch(t *testing.T) {
 			if result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "charge_refund"}); err != nil || result.IsError {
 				t.Fatalf("a call of a tool by its own name = %+v, %v", result, err)
 			}
-			var wire *jsonrpc.Error
-			if _, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "call", Arguments: map[string]any{"name": "missing"}}); !errors.As(err, &wire) || wire.Code != jsonrpc.CodeInvalidParams {
-				t.Fatalf("call of an unknown tool = %v", err)
+			if result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "call", Arguments: map[string]any{"name": "missing"}}); err != nil || !result.IsError ||
+				result.Content[0].(*mcp.TextContent).Text != "unknown tool missing" {
+				t.Fatalf("call of an unknown tool = %+v, %v, want a tool error that names it", result, err)
 			}
 			if result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "describe", Arguments: map[string]any{"names": []string{"missing"}}}); err != nil || !result.IsError {
 				t.Fatalf("describe of an unknown tool = %+v, %v", result, err)
