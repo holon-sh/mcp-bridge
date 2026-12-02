@@ -224,19 +224,19 @@ func named(tools []listedTool, name string) (listedTool, error) {
 	return tools[i], nil
 }
 
-// best is the tools whose name, title or description contains every word of query, those whose name or title
-// contains more of the words first.
+// best is the tools whose name, title or description contains every word of query: those whose name and title hold
+// more of the words first, and then those whose name and title are shorter, which are the more specific.
 func best(tools []listedTool, query string) []match {
 	type scored struct {
 		match
-		score int
+		score, length int
 	}
 	var found []scored
 	words := strings.Fields(strings.ToLower(query))
 tools:
 	for _, tool := range tools {
 		heading, text := strings.ToLower(tool.Name+" "+tool.Title), strings.ToLower(tool.Description)
-		candidate := scored{match: tool.match}
+		candidate := scored{match: tool.match, length: len(heading)}
 		for _, word := range words {
 			switch {
 			case strings.Contains(heading, word):
@@ -247,7 +247,7 @@ tools:
 		}
 		found = append(found, candidate)
 	}
-	slices.SortStableFunc(found, func(a, b scored) int { return b.score - a.score })
+	slices.SortStableFunc(found, func(a, b scored) int { return cmp.Or(b.score-a.score, a.length-b.length) })
 	matches := []match{}
 	for _, f := range found[:min(len(found), searchMatches)] {
 		matches = append(matches, f.match)

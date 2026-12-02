@@ -88,11 +88,11 @@ func TestSearch(t *testing.T) {
 			}
 			found := structured("search", map[string]any{"query": "Customer"}).(map[string]any)["tools"]
 			if want := []any{
-				map[string]any{"name": "create_customer", "title": "Create a customer"},
 				map[string]any{"name": "list_customers", "description": "Lists customers."},
+				map[string]any{"name": "create_customer", "title": "Create a customer"},
 				map[string]any{"name": "charge_refund", "description": "Refunds a charge to a customer."},
 			}; !reflect.DeepEqual(found, want) {
-				t.Fatalf("search = %v, want the tools that name customers first", found)
+				t.Fatalf("search = %v, want the tools that name customers first, the shorter name first", found)
 			}
 			described := structured("describe", map[string]any{"names": []string{"create_customer"}}).(map[string]any)["tools"].([]any)
 			if definition := described[0].(map[string]any); len(described) != 1 || definition["name"] != "create_customer" || definition["inputSchema"] == nil {
