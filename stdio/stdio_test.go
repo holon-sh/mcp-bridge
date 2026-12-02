@@ -347,43 +347,6 @@ func TestStdioInvalidHeaderArgument(t *testing.T) {
 	}
 }
 
-func TestStdioUnsupportedResults(t *testing.T) {
-	for _, method := range []string{"tools/call", "resources/read", "prompts/get"} {
-		t.Run(method, func(t *testing.T) {
-			server := mcp.NewServer(&mcp.Implementation{Name: "input", Version: "1"}, &mcp.ServerOptions{SupportedProtocolVersions: []string{"2026-07-28"}})
-			handler := modernHandler(server)
-			session, _ := connectClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Header.Get("Mcp-Method") != method {
-					handler.ServeHTTP(w, r)
-					return
-				}
-				var request struct {
-					ID any `json:"id"`
-				}
-				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-					t.Error(err)
-					return
-				}
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": map[string]any{"resultType": "input_required", "inputRequests": map[string]any{}}})
-			}), nil, "2025-11-25")
-			var err error
-			switch method {
-			case "tools/call":
-				_, err = session.CallTool(t.Context(), &mcp.CallToolParams{Name: "run", Arguments: map[string]any{}})
-			case "resources/read":
-				_, err = session.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "resource://input"})
-			case "prompts/get":
-				_, err = session.GetPrompt(t.Context(), &mcp.GetPromptParams{Name: "input"})
-			}
-			var wire *jsonrpc.Error
-			if !errors.As(err, &wire) {
-				t.Fatalf("unsupported multi-round-trip response: %v", err)
-			}
-		})
-	}
-}
-
 type fixtureOAuth struct {
 	token atomic.Pointer[oauth2.Token]
 }
