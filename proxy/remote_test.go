@@ -45,12 +45,16 @@ func TestNativeDiscoveryStreams(t *testing.T) {
 			}))),
 		}, nil
 	}))
-	response, err := transport.RoundTrip(legacyRequest(t, "https://example.com", "server/discover", "alice"))
-	if err != nil || buffered.Load() {
-		t.Fatalf("stream was buffered: %v", err)
-	}
-	if body, err := io.ReadAll(response.Body); string(body) != events || err != nil {
-		t.Fatalf("stream was not passed through: %q, %v", body, err)
+	notifications, _ := http.NewRequest(http.MethodGet, "https://example.com", nil)
+	for _, r := range []*http.Request{legacyRequest(t, "https://example.com", "server/discover", "alice"), notifications} {
+		buffered.Store(false)
+		response, err := transport.RoundTrip(r)
+		if err != nil || buffered.Load() {
+			t.Fatalf("%s stream was buffered: %v", r.Method, err)
+		}
+		if body, err := io.ReadAll(response.Body); string(body) != events || err != nil {
+			t.Fatalf("%s stream was not passed through: %q, %v", r.Method, body, err)
+		}
 	}
 }
 

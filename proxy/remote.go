@@ -32,6 +32,9 @@ func NewRemoteTransport(base http.RoundTripper) http.RoundTripper {
 type legacyFallback struct{ base http.RoundTripper }
 
 func (t legacyFallback) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Body == nil {
+		return t.base.RoundTrip(r)
+	}
 	sent, err := io.ReadAll(r.Body)
 	_ = r.Body.Close()
 	if err != nil {
