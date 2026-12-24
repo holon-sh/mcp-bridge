@@ -104,7 +104,6 @@ func main() {
 	end := math.Ceil(longest/step) * step
 
 	for mode, t := range themes {
-		var svg strings.Builder
 		var body strings.Builder
 		y := top
 		for g, bars := range charted {
@@ -141,11 +140,9 @@ func main() {
 			fmt.Fprintf(&body, `<text x="%.1f" y="%d" font-size="12" fill="%s" text-anchor="middle">%s</text>`+"\n", left+tick/end*plot, y+18, t.muted, label)
 		}
 		height := y + 34
-		fmt.Fprintf(&svg, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" width="%d" height="%d" role="img" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">`+"\n",
-			width, height, width, height)
-		svg.WriteString(body.String())
-		svg.WriteString("</svg>\n")
-		if err := os.WriteFile(".github/benchmark-"+mode+".svg", []byte(svg.String()), 0o644); err != nil {
+		svg := fmt.Sprintf(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" width="%d" height="%d" role="img" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">`+"\n",
+			width, height, width, height) + body.String() + "</svg>\n"
+		if err := os.WriteFile(".github/benchmark-"+mode+".svg", []byte(svg), 0o644); err != nil {
 			fmt.Fprintln(os.Stderr, "chart:", err)
 			os.Exit(1)
 		}

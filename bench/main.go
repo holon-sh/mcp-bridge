@@ -89,8 +89,17 @@ func run() error {
 		go func() { bridge.Wait(); close(exited) }()
 	}
 
-	if err := c.greet(exited); err != nil {
-		return err
+	// Retry the first exchange until the bridge answers it.
+	for {
+		err := c.initialize()
+		if err == nil {
+			break
+		}
+		select {
+		case <-exited:
+			return fmt.Errorf("the bridge exited: %w", err)
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 	call := map[string]any{"name": "echo", "arguments": map[string]string{"text": "hello"}}
 	if err := c.call(call); err != nil {
@@ -139,32 +148,7 @@ type client struct {
 
 var streamable = &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 256}, Timeout: 30 * time.Second}
 
-// greet retries the first exchange until the bridge answers it, and checks the bridge lists the echo tool. MCP
-// 2026-07-28 has no exchange of its own before a call.
-func (c *client) greet(exited <-chan struct{}) error {
-	for {
-		err := c.initialize()
-		if err == nil {
-			break
-		}
-		select {
-		case <-exited:
-			return fmt.Errorf("the bridge exited: %w", err)
-		case <-time.After(10 * time.Millisecond):
-		}
-	}
-	result, err := c.request("tools/list", map[string]any{})
-	if err != nil {
-		return err
-	}
-	var listed struct{ Tools []struct{ Name string } }
-	json.Unmarshal(result, &listed)
-	if !slices.ContainsFunc(listed.Tools, func(tool struct{ Name string }) bool { return tool.Name == "echo" }) {
-		return fmt.Errorf("%s lists no echo tool: %s", *name, result)
-	}
-	return nil
-}
-
+// initialize is the first exchange. MCP 2026-07-28 has none of its own before a call, so it lists the tools.
 func (c *client) initialize() error {
 	if *current {
 		_, err := c.request("tools/list", map[string]any{})
