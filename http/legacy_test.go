@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -146,6 +147,9 @@ func TestLegacyClientsBoundaries(t *testing.T) {
 		{name: "null params", method: "POST", version: "2025-06-18", body: `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":null}`, status: 400},
 		{name: "authorization challenge", method: "POST", version: "2025-06-18", body: call, upstream: 401, challenge: `Bearer resource_metadata="https://example.test/metadata"`, reply: `{"error":"login required"}`, want: `{"error":"login required"}`, status: 401},
 		{name: "JSON-RPC error", method: "POST", version: "2025-06-18", body: call, upstream: 200, reply: `{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"session inactive","data":{"retry":false}}}`, want: `{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"session inactive","data":{"retry":false}}}`, status: 200},
+		{name: "rewritten result", method: "POST", version: "2025-06-18", body: `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`, upstream: 200, reply: `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"list","outputSchema":{"type":"array"}}]}}`, want: `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"list"}]}}`, status: 200},
+		{name: "rewritten stream", method: "POST", version: "2025-06-18", body: `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`, upstream: 200, contentType: "text/event-stream",
+			reply: "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"list\",\"outputSchema\":{\"type\":\"array\"}}]}}\n\n", want: "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"list\"}]}}\n\n", status: 200},
 		{name: "unreadable discovery", method: "POST", body: initialize, upstream: 200, contentType: "text/event-stream", reply: "event: message\n\n", status: 502},
 		{name: "discovery split across data fields", method: "POST", body: initialize, upstream: 200, contentType: "text/event-stream",
 			reply: "event: message\ndata: {\"jsonrpc\":\"2.0\",\ndata: \"id\":1,\"result\":{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{\"tools\":{}}}}\n\n", status: 200},
@@ -154,7 +158,12 @@ func TestLegacyClientsBoundaries(t *testing.T) {
 			upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", cmp.Or(tc.contentType, "application/json"))
 				w.Header().Set("WWW-Authenticate", tc.challenge)
-				w.WriteHeader(cmp.Or(tc.upstream, http.StatusTeapot))
+				w.Header().Set("Content-Length", strconv.Itoa(len(tc.reply)))
+				if status := cmp.Or(tc.upstream, http.StatusTeapot); status != http.StatusOK {
+					w.WriteHeader(status)
+				} else if tc.contentType == "text/event-stream" {
+					w.(http.Flusher).Flush()
+				}
 				io.WriteString(w, tc.reply)
 			})
 			handler := mcphttp.WithLegacyClients(upstream, 1<<10, func(*http.Request, proxy.Request) (json.RawMessage, error) { return nil, nil })
@@ -167,6 +176,9 @@ func TestLegacyClientsBoundaries(t *testing.T) {
 			handler.ServeHTTP(w, r)
 			if w.Code != tc.status || w.Header().Get("WWW-Authenticate") != tc.challenge || tc.want != "" && w.Body.String() != tc.want {
 				t.Fatalf("response = %d %v %s", w.Code, w.Header(), w.Body.String())
+			}
+			if length := w.Result().ContentLength; length >= 0 && length != int64(w.Body.Len()) {
+				t.Fatalf("Content-Length = %d for a body of %d bytes", length, w.Body.Len())
 			}
 		})
 	}

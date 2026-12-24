@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/holon-sh/mcp-bridge/internal/remote"
 	"github.com/holon-sh/mcp-bridge/proxy"
 	mcpbridge "github.com/holon-sh/mcp-bridge/stdio"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -35,35 +36,28 @@ func newConnectCommand(input io.ReadCloser, output io.WriteCloser) *cobra.Comman
 			}
 			base := http.DefaultTransport.(*http.Transport).Clone()
 			base.MaxIdleConnsPerHost = proxy.MaxRequests
-			client := &http.Client{Transport: headerTransport{base, values}, CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			client := &http.Client{Transport: remote.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				r = r.Clone(r.Context())
+				maps.Copy(r.Header, values.Clone())
+				return base.RoundTrip(r)
+			}), CheckRedirect: func(r *http.Request, via []*http.Request) error {
 				if len(via) >= 10 {
 					return errors.New("too many remote redirects")
 				}
-				if len(via) > 0 && (r.URL.Scheme != via[0].URL.Scheme || !strings.EqualFold(r.URL.Host, via[0].URL.Host)) {
+				if r.URL.Scheme != via[0].URL.Scheme || !strings.EqualFold(r.URL.Host, via[0].URL.Host) {
 					return errors.New("remote redirect changes origin")
 				}
 				return nil
 			}}
-			var remote mcp.Transport = &mcp.StreamableClientTransport{Endpoint: args[0], HTTPClient: client}
+			var upstream mcp.Transport = &mcp.StreamableClientTransport{Endpoint: args[0], HTTPClient: client}
 			if transport == "sse" {
-				remote = &mcp.SSEClientTransport{Endpoint: args[0], HTTPClient: client}
+				upstream = &mcp.SSEClientTransport{Endpoint: args[0], HTTPClient: client}
 			}
-			return mcpbridge.Run(command.Context(), remote, &mcp.IOTransport{Reader: input, Writer: output, MaxLineLength: proxy.MaxMessageBytes})
+			return mcpbridge.Run(command.Context(), upstream, &mcp.IOTransport{Reader: input, Writer: output, MaxLineLength: proxy.MaxMessageBytes})
 		},
 	}
 	flags := command.Flags()
 	flags.StringVar(&transport, "transport", "streamable-http", "Remote transport: streamable-http or sse")
 	flags.StringArrayVar(&headers, "header", nil, "Remote `header` as Name: value (repeatable)")
 	return command
-}
-
-type headerTransport struct {
-	base    http.RoundTripper
-	headers http.Header
-}
-
-func (t headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	r = r.Clone(r.Context())
-	maps.Copy(r.Header, t.headers.Clone())
-	return t.base.RoundTrip(r)
 }

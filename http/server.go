@@ -7,10 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"os/exec"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -33,12 +31,9 @@ type Server struct {
 	cancel       context.CancelFunc
 	command      func() *exec.Cmd
 	pinned       bool
+	current      func() (*currentBridge, error)
 	mu           sync.Mutex
-	current      *currentBridge
-	currentErr   error
-	currentOnce  sync.Once
 	sessions     map[string]*legacySession
-	closed       bool
 	err          error
 	once         sync.Once
 	done         chan struct{}
@@ -46,14 +41,12 @@ type Server struct {
 	legacyEvents *mcp.MemoryEventStore
 }
 
+const sessionTimeout = 5 * time.Minute
+
 type legacySession struct {
 	transport http.Handler
 	cancel    context.CancelFunc
 	done      chan struct{}
-	timer     *time.Timer
-	timeout   time.Duration
-	mu        sync.Mutex
-	closing   bool
 }
 
 // Start returns a handler that serves the MCP command over Streamable HTTP and
@@ -70,20 +63,15 @@ func Start(ctx context.Context, command func() *exec.Cmd, opts Options) (*Server
 	b := &Server{ctx: ctx, cancel: cancel, command: command, pinned: opts.ProtocolVersion != "", sessions: make(map[string]*legacySession), done: make(chan struct{})}
 	b.legacyEvents = mcp.NewMemoryEventStore(nil)
 	b.legacyEvents.SetMaxBytes(maxQueuedBytes)
+	b.current = sync.OnceValues(b.startCurrent)
 	if b.pinned {
-		if _, err := b.getCurrent(); err != nil {
+		if _, err := b.current(); err != nil {
 			b.stop(err)
 			<-b.done
 			return nil, err
 		}
 	}
-	go func() {
-		select {
-		case <-ctx.Done():
-			b.stop(ctx.Err())
-		case <-b.done:
-		}
-	}()
+	context.AfterFunc(ctx, func() { b.stop(ctx.Err()) })
 	return b, nil
 }
 
@@ -100,73 +88,39 @@ func (b *Server) Close() error { b.stop(nil); return b.Wait() }
 func (b *Server) stop(err error) {
 	b.once.Do(func() {
 		b.mu.Lock()
-		b.closed = true
 		b.err = err
-		b.mu.Unlock()
 		b.cancel()
-		go func() {
-			b.work.Wait()
-			b.mu.Lock()
-			current := b.current
-			sessions := slices.Collect(maps.Values(b.sessions))
-			b.mu.Unlock()
-			var wg sync.WaitGroup
-			if current != nil {
-				wg.Go(func() { current.stop(nil); <-current.done })
-			}
-			for _, s := range sessions {
-				wg.Go(func() { s.close(); <-s.done })
-			}
-			wg.Wait()
-			close(b.done)
-		}()
+		b.mu.Unlock()
+		go func() { b.work.Wait(); close(b.done) }()
 	})
 }
 
-func (b *Server) getCurrent() (*currentBridge, error) {
-	b.currentOnce.Do(func() {
-		b.mu.Lock()
-		if b.closed {
-			b.currentErr = errors.New("MCP bridge stopped")
-			b.mu.Unlock()
-			return
-		}
-		b.work.Add(1)
-		b.mu.Unlock()
-		defer b.work.Done()
-		current, err := startCurrent(b.ctx, b.command(), b.pinned)
-		b.mu.Lock()
-		b.current, b.currentErr = current, err
-		b.mu.Unlock()
-		if err != nil {
-			return
-		}
-		go func() { <-current.done; b.stop(current.err) }()
-	})
+func (b *Server) startCurrent() (*currentBridge, error) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.closed {
-		return nil, errors.New("MCP bridge stopped")
+	if err := b.ctx.Err(); err != nil {
+		b.mu.Unlock()
+		return nil, err
 	}
-	return b.current, b.currentErr
+	b.work.Add(1)
+	b.mu.Unlock()
+	defer b.work.Done()
+	current, err := startCurrent(b.ctx, b.command(), b.pinned)
+	if err != nil {
+		return nil, err
+	}
+	b.work.Go(func() { <-current.done; b.stop(cmp.Or(b.ctx.Err(), context.Cause(current.ctx))) })
+	return current, nil
 }
 
 // ServeHTTP serves /mcp, /sse, and /messages, or any path when
 // Options.ProtocolVersion is set.
 func (b *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	b.mu.Lock()
-	closed := b.closed
-	b.mu.Unlock()
-	if closed {
+	if b.ctx.Err() != nil {
 		http.Error(w, "MCP bridge stopped", 503)
 		return
 	}
 	if b.pinned {
-		current, err := b.getCurrent()
-		if err != nil {
-			http.Error(w, "MCP process unavailable", 503)
-			return
-		}
+		current, _ := b.current()
 		current.serveHTTP(w, r, nil)
 		return
 	}
@@ -215,7 +169,7 @@ func (b *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.transport.ServeHTTP(w, r)
 		return
 	}
-	current, err := b.getCurrent()
+	current, err := b.current()
 	if err != nil {
 		var rpcErr *jsonrpc.Error
 		if req, ok := msg.(*jsonrpc.Request); ok && errors.As(err, &rpcErr) {
@@ -234,12 +188,12 @@ func (b *Server) newSession(id string, transport interface {
 	http.Handler
 }) (s *legacySession, err error) {
 	b.mu.Lock()
-	if b.closed || len(b.sessions) >= proxy.MaxRequests {
+	if b.ctx.Err() != nil || len(b.sessions) >= proxy.MaxRequests {
 		b.mu.Unlock()
 		return nil, errors.New("MCP session limit exceeded or bridge stopped")
 	}
 	ctx, cancel := context.WithCancel(b.ctx)
-	s = &legacySession{transport: transport, cancel: cancel, done: make(chan struct{}), timeout: 5 * time.Minute}
+	s = &legacySession{transport: transport, cancel: cancel, done: make(chan struct{})}
 	b.sessions[id] = s
 	b.work.Add(1)
 	b.mu.Unlock()
@@ -261,20 +215,19 @@ func (b *Server) newSession(id string, transport interface {
 		process.Close()
 		return nil, err
 	}
-	s.mu.Lock()
-	s.timer = time.AfterFunc(s.timeout, s.close)
-	s.mu.Unlock()
-	go func() {
-		err := proxy.Relay(ctx, process, &activeConnection{Connection: conn, session: s, pending: make(map[jsonrpc.ID]bool)})
+	b.work.Go(func() {
+		idle := time.AfterFunc(sessionTimeout, cancel)
+		err := proxy.Relay(ctx, process, &activeConnection{Connection: conn, idle: idle, pending: make(map[jsonrpc.ID]bool)})
 		if err != nil && ctx.Err() == nil {
 			_, _ = fmt.Fprintln(process.log, "mcp-bridge:", err)
 		}
-		s.close()
+		idle.Stop()
+		cancel()
 		b.mu.Lock()
 		delete(b.sessions, id)
 		b.mu.Unlock()
 		close(s.done)
-	}()
+	})
 	return s, nil
 }
 
@@ -282,7 +235,7 @@ func (b *Server) newSession(id string, transport interface {
 // while messages flow and drops responses to requests the client cancelled.
 type activeConnection struct {
 	mcp.Connection
-	session *legacySession
+	idle    *time.Timer
 	mu      sync.Mutex
 	pending map[jsonrpc.ID]bool
 }
@@ -292,7 +245,7 @@ func (c *activeConnection) Read(ctx context.Context) (jsonrpc.Message, error) {
 	if err != nil {
 		return msg, err
 	}
-	c.session.touch()
+	c.idle.Reset(sessionTimeout)
 	req, ok := msg.(*jsonrpc.Request)
 	if !ok {
 		return msg, nil
@@ -325,23 +278,8 @@ func (c *activeConnection) Write(ctx context.Context, msg jsonrpc.Message) error
 			return nil
 		}
 	}
-	c.session.touch()
+	c.idle.Reset(sessionTimeout)
 	return c.Connection.Write(ctx, msg)
-}
-
-func (s *legacySession) touch() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.closing {
-		s.timer.Reset(s.timeout)
-	}
-}
-func (s *legacySession) close() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.closing = true
-	s.timer.Stop()
-	s.cancel()
 }
 
 func (b *Server) serveLegacy(w http.ResponseWriter, r *http.Request, id string, sse bool) {
@@ -362,7 +300,7 @@ func (b *Server) serveLegacy(w http.ResponseWriter, r *http.Request, id string, 
 		return
 	}
 	if !sse && r.Method == http.MethodDelete {
-		s.close()
+		s.cancel()
 		<-s.done
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -397,7 +335,7 @@ func (b *Server) serveSSE(w http.ResponseWriter, r *http.Request) {
 	}
 	select {
 	case <-r.Context().Done():
-		s.close()
+		s.cancel()
 		<-s.done
 	case <-s.done:
 	}
