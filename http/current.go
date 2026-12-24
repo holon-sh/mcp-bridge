@@ -368,9 +368,6 @@ func (b *currentBridge) route(msg jsonrpc.Message) {
 			message.ID = c.original
 			c.completed = true
 		}
-		if result := translate.Result(message.Result); result != nil {
-			message.Result = result
-		}
 	case *jsonrpc.Request:
 		var params, meta map[string]json.RawMessage
 		_ = json.Unmarshal(message.Params, &params)
