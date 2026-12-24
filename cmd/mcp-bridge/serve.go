@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
@@ -48,18 +49,15 @@ func newServeCommand() *cobra.Command {
 			defer b.Close()
 			handler := protection.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				origin := r.Header.Get("Origin")
-				for _, allowed := range origins {
-					if origin == allowed {
-						w.Header().Set("Access-Control-Allow-Origin", origin)
-						w.Header().Add("Vary", "Origin")
-						w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id")
-						if r.Method == http.MethodOptions {
-							w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE")
-							w.Header().Set("Access-Control-Allow-Headers", r.Header.Get("Access-Control-Request-Headers"))
-							w.WriteHeader(http.StatusNoContent)
-							return
-						}
-						break
+				if slices.Contains(origins, origin) {
+					w.Header().Set("Access-Control-Allow-Origin", origin)
+					w.Header().Add("Vary", "Origin")
+					w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id")
+					if r.Method == http.MethodOptions {
+						w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE")
+						w.Header().Set("Access-Control-Allow-Headers", r.Header.Get("Access-Control-Request-Headers"))
+						w.WriteHeader(http.StatusNoContent)
+						return
 					}
 				}
 				b.ServeHTTP(w, r)
@@ -79,9 +77,6 @@ func newServeCommand() *cobra.Command {
 			case err = <-exited:
 			}
 			_ = server.Close()
-			if errors.Is(err, http.ErrServerClosed) {
-				return nil
-			}
 			return err
 		},
 	}
