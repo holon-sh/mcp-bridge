@@ -1,12 +1,12 @@
 package mcphttp
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"os/exec"
 	"slices"
@@ -29,16 +29,14 @@ const (
 )
 
 type currentBridge struct {
-	conn     mcp.Connection
-	pinned   bool
-	log      io.Writer
-	mu       sync.Mutex
-	pending  map[string]*call
-	queued   int
-	err      error
-	stopOnce sync.Once
-	stopping chan struct{}
-	done     chan struct{}
+	ctx     context.Context
+	stop    context.CancelCauseFunc
+	conn    *processConnection
+	pinned  bool
+	mu      sync.Mutex
+	pending map[string]*call
+	queued  int
+	done    chan struct{}
 
 	// discovery answers server/discover for a process that predates it.
 	discovery json.RawMessage
@@ -67,7 +65,9 @@ func startCurrent(ctx context.Context, cmd *exec.Cmd, pinned bool) (*currentBrid
 	if err != nil {
 		return nil, err
 	}
-	b := &currentBridge{conn: conn, pinned: pinned, log: conn.log, pending: map[string]*call{}, stopping: make(chan struct{}), done: make(chan struct{})}
+	b := &currentBridge{conn: conn, pinned: pinned, pending: map[string]*call{}, done: make(chan struct{})}
+	b.ctx, b.stop = context.WithCancelCause(ctx)
+	context.AfterFunc(b.ctx, func() { _ = conn.Close(); close(b.done) })
 	go b.read()
 	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -90,6 +90,7 @@ func startCurrent(ctx context.Context, cmd *exec.Cmd, pinned bool) (*currentBrid
 		}
 	}
 	if err != nil {
+		err = cmp.Or(ctx.Err(), err)
 		b.stop(err)
 		<-b.done
 		return nil, fmt.Errorf("discover MCP server: %w", err)
@@ -127,7 +128,7 @@ func (b *currentBridge) watchTools() {
 			select {
 			case <-time.After(time.Second):
 				continue
-			case <-b.stopping:
+			case <-b.ctx.Done():
 				return
 			}
 		}
@@ -213,24 +214,9 @@ func clientMeta() mcp.Meta {
 	}
 }
 
-func (b *currentBridge) stop(err error) {
-	b.stopOnce.Do(func() {
-		b.mu.Lock()
-		b.err = err
-		b.mu.Unlock()
-		close(b.stopping)
-		go func() {
-			_ = b.conn.Close()
-			close(b.done)
-		}()
-	})
-}
-
 func (b *currentBridge) write(ctx context.Context, msg jsonrpc.Message) error {
-	select {
-	case <-b.stopping:
+	if b.ctx.Err() != nil {
 		return errors.New("MCP process stopped")
-	default:
 	}
 	err := b.conn.Write(ctx, msg)
 	if err != nil && ctx.Err() == nil {
@@ -316,7 +302,7 @@ func (b *currentBridge) receive(ctx context.Context, c *call) (jsonrpc.Message, 
 		return d.message, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case <-b.stopping:
+	case <-b.ctx.Done():
 		return nil, errors.New("MCP process stopped")
 	}
 }
@@ -407,18 +393,18 @@ func (b *currentBridge) route(msg jsonrpc.Message) {
 		}
 	}
 	if c == nil {
-		_, _ = fmt.Fprintln(b.log, "mcp-bridge: discarded uncorrelated upstream message")
+		_, _ = fmt.Fprintln(b.conn.log, "mcp-bridge: discarded uncorrelated upstream message")
 		return
 	}
 	data, _ := jsonrpc.EncodeMessage(msg)
 	if b.queued+len(data) > maxQueuedBytes {
-		go b.stop(errors.New("MCP output buffer limit exceeded"))
+		b.stop(errors.New("MCP output buffer limit exceeded"))
 		return
 	}
 	select {
 	case c.messages <- delivery{message: msg, size: len(data)}:
 		b.queued += len(data)
 	default:
-		go b.stop(errors.New("MCP consumer too slow"))
+		b.stop(errors.New("MCP consumer too slow"))
 	}
 }
