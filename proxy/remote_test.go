@@ -1,7 +1,6 @@
 package proxy_test
 
 import (
-	"bytes"
 	"cmp"
 	"compress/gzip"
 	"context"
@@ -28,31 +27,24 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-type readerFunc func([]byte) (int, error)
-
-func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
-
 func TestNativeDiscoveryStreams(t *testing.T) {
 	const events = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"supportedVersions\":[\"2026-07-28\"]}}\n\n"
-	var buffered atomic.Bool
+	var unsent *strings.Reader
 	transport := proxy.NewRemoteTransport(remote.RoundTripFunc(func(*http.Request) (*http.Response, error) {
+		unsent = strings.NewReader("\n")
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": {"text/event-stream; charset=utf-8"}},
-			Body: io.NopCloser(io.MultiReader(strings.NewReader(events), readerFunc(func([]byte) (int, error) {
-				buffered.Store(true)
-				return 0, io.EOF
-			}))),
+			Body:       io.NopCloser(io.MultiReader(strings.NewReader(events), unsent)),
 		}, nil
 	}))
 	notifications, _ := http.NewRequest(http.MethodGet, "https://example.com", nil)
 	for _, r := range []*http.Request{legacyRequest(t, "https://example.com", "server/discover", "alice"), notifications} {
-		buffered.Store(false)
 		response, err := transport.RoundTrip(r)
-		if err != nil || buffered.Load() {
+		if err != nil || unsent.Len() == 0 {
 			t.Fatalf("%s stream was buffered: %v", r.Method, err)
 		}
-		if body, err := io.ReadAll(response.Body); string(body) != events || err != nil {
+		if body, err := io.ReadAll(response.Body); string(body) != events+"\n" || err != nil {
 			t.Fatalf("%s stream was not passed through: %q, %v", r.Method, body, err)
 		}
 	}
@@ -76,16 +68,14 @@ func legacyTestRejectCurrent(handler http.Handler) http.HandlerFunc {
 				mcphttp.WriteError(w, http.StatusOK, req.ID, &jsonrpc.Error{Code: jsonrpc.CodeMethodNotFound, Message: "method not found"})
 				return
 			}
-			if req.Method != "notifications/initialized" {
-				mcphttp.WriteError(w, http.StatusBadRequest, req.ID, proxy.UnsupportedVersion(proxy.CurrentVersion, []string{"2025-06-18"}))
-				return
-			}
+			mcphttp.WriteError(w, http.StatusBadRequest, req.ID, proxy.UnsupportedVersion(proxy.CurrentVersion, []string{"2025-06-18"}))
+			return
 		}
 		handler.ServeHTTP(w, r)
 	}
 }
 
-func legacyTestProvider(version string, call func(http.ResponseWriter, *http.Request, *jsonrpc.Request)) http.HandlerFunc {
+func legacyTestProvider(call func(http.ResponseWriter, *http.Request, *jsonrpc.Request)) http.HandlerFunc {
 	return legacyTestRejectCurrent(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		req, ok := mcphttp.ReadMessage(w, r, mcp.DefaultMaxLineLength).(*jsonrpc.Request)
@@ -97,7 +87,7 @@ func legacyTestProvider(version string, call func(http.ResponseWriter, *http.Req
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"jsonrpc": "2.0", "id": req.ID.Raw(),
 				"result": &mcp.InitializeResult{
-					ProtocolVersion: version, ServerInfo: &mcp.Implementation{Name: "legacy", Version: "1"},
+					ProtocolVersion: "2025-06-18", ServerInfo: &mcp.Implementation{Name: "legacy", Version: "1"},
 					Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
 				},
 			})
@@ -149,11 +139,6 @@ func TestLegacyCompatibility(t *testing.T) {
 			Resources: &mcp.ResourceCapabilities{Subscribe: true},
 		},
 	})
-	t.Cleanup(func() {
-		for session := range server.Sessions() {
-			session.Close()
-		}
-	})
 	tool := &mcp.Tool{
 		Name:        "profile",
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{"format": map[string]any{"type": "string", "enum": []string{"concise"}}}},
@@ -202,7 +187,6 @@ func TestLegacyCompatibility(t *testing.T) {
 			deleted.Add(1)
 		}
 		maps.Copy(w.Header(), recorder.Header())
-		w.Header().Del("Content-Length")
 		w.Header().Set("Set-Cookie", "must-not-leak=1")
 		w.Header().Set("Content-Encoding", "gzip")
 		w.WriteHeader(recorder.Code)
@@ -282,7 +266,7 @@ func TestLegacyServerAnswers(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls, executions atomic.Int32
-			provider := legacyTestProvider("2025-06-18", func(w http.ResponseWriter, _ *http.Request, req *jsonrpc.Request) {
+			provider := legacyTestProvider(func(w http.ResponseWriter, _ *http.Request, req *jsonrpc.Request) {
 				executions.Add(1)
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"jsonrpc": "2.0", "id": req.ID.Raw(), "result": &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "legacy"}}},
@@ -328,7 +312,7 @@ func TestLegacyCancellationDoesNotReplayTool(t *testing.T) {
 	var executions atomic.Int32
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	transport, endpoint := legacyTestTransport(t, legacyTestProvider("2025-06-18", func(_ http.ResponseWriter, r *http.Request, _ *jsonrpc.Request) {
+	transport, endpoint := legacyTestTransport(t, legacyTestProvider(func(_ http.ResponseWriter, r *http.Request, _ *jsonrpc.Request) {
 		if executions.Add(1) != 1 {
 			t.Error("cancelled tool was replayed")
 			return
@@ -349,7 +333,7 @@ func TestLegacyCancellationDoesNotReplayTool(t *testing.T) {
 
 func TestLegacyFailuresDoNotReplayTools(t *testing.T) {
 	var executions atomic.Int32
-	transport, endpoint := legacyTestTransport(t, legacyTestProvider("2025-06-18", func(w http.ResponseWriter, _ *http.Request, req *jsonrpc.Request) {
+	transport, endpoint := legacyTestTransport(t, legacyTestProvider(func(w http.ResponseWriter, _ *http.Request, req *jsonrpc.Request) {
 		executions.Add(1)
 		mcphttp.WriteError(w, http.StatusOK, req.ID, &jsonrpc.Error{
 			Code: -32603, Message: "tool execution failed", Data: json.RawMessage(`{"detail":"preserved"}`),
@@ -384,12 +368,13 @@ func TestLegacyHTTPRejections(t *testing.T) {
 	} {
 		t.Run(fmt.Sprintf("%s/%d", tc.stage, tc.status), func(t *testing.T) {
 			var calls atomic.Int32
-			provider := legacyTestProvider("2025-06-18", func(http.ResponseWriter, *http.Request, *jsonrpc.Request) { calls.Add(1) })
+			provider := legacyTestProvider(func(http.ResponseWriter, *http.Request, *jsonrpc.Request) { calls.Add(1) })
 			transport, endpoint := legacyTestTransport(t, func(w http.ResponseWriter, r *http.Request) {
-				body, _ := io.ReadAll(r.Body)
-				r.Body = io.NopCloser(bytes.NewReader(body))
-				message, _ := jsonrpc.DecodeMessage(body)
-				if request, ok := message.(*jsonrpc.Request); !ok || request.Method != tc.stage || r.Header.Get("Mcp-Protocol-Version") == proxy.CurrentVersion {
+				request, ok := mcphttp.ReadMessage(w, r, mcp.DefaultMaxLineLength).(*jsonrpc.Request)
+				if !ok {
+					return
+				}
+				if request.Method != tc.stage || r.Header.Get("Mcp-Protocol-Version") == proxy.CurrentVersion {
 					provider.ServeHTTP(w, r)
 					return
 				}
