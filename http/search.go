@@ -146,7 +146,7 @@ func (s *search) call(r *http.Request, request *mcp.CallToolRequest, input callI
 	params.Name, params.Arguments = tool.Name, input.Arguments
 	encoded, _ := json.Marshal(params)
 	call := &jsonrpc.Request{ID: id, Method: proxy.MethodCallTool, Params: encoded}
-	forwarded := currentRequest(r.Context(), r, call)
+	forwarded := currentRequest(r, call)
 	if err := proxy.SetToolHeaders(forwarded.Header, call, tool.InputSchema); err != nil {
 		return nil, err
 	}
@@ -177,7 +177,7 @@ func (s *search) list(r *http.Request, meta any) ([]listedTool, error) {
 	}
 	params, _ := json.Marshal(map[string]any{"_meta": meta})
 	definitions, hints, err := proxy.ListTools(r.Context(), params, func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
-		return s.send(currentRequest(ctx, r, &jsonrpc.Request{ID: id, Method: method, Params: params}))
+		return s.send(currentRequest(r.WithContext(ctx), &jsonrpc.Request{ID: id, Method: method, Params: params}))
 	})
 	if err != nil {
 		return nil, err
