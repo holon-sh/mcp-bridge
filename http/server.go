@@ -41,14 +41,12 @@ type Server struct {
 	legacyEvents *mcp.MemoryEventStore
 }
 
+const sessionTimeout = 5 * time.Minute
+
 type legacySession struct {
 	transport http.Handler
 	cancel    context.CancelFunc
 	done      chan struct{}
-	timer     *time.Timer
-	timeout   time.Duration
-	mu        sync.Mutex
-	closing   bool
 }
 
 // Start returns a handler that serves the MCP command over Streamable HTTP and
@@ -195,7 +193,7 @@ func (b *Server) newSession(id string, transport interface {
 		return nil, errors.New("MCP session limit exceeded or bridge stopped")
 	}
 	ctx, cancel := context.WithCancel(b.ctx)
-	s = &legacySession{transport: transport, cancel: cancel, done: make(chan struct{}), timeout: 5 * time.Minute}
+	s = &legacySession{transport: transport, cancel: cancel, done: make(chan struct{})}
 	b.sessions[id] = s
 	b.work.Add(1)
 	b.mu.Unlock()
@@ -217,15 +215,14 @@ func (b *Server) newSession(id string, transport interface {
 		process.Close()
 		return nil, err
 	}
-	s.mu.Lock()
-	s.timer = time.AfterFunc(s.timeout, s.close)
-	s.mu.Unlock()
 	b.work.Go(func() {
-		err := proxy.Relay(ctx, process, &activeConnection{Connection: conn, session: s, pending: make(map[jsonrpc.ID]bool)})
+		idle := time.AfterFunc(sessionTimeout, cancel)
+		err := proxy.Relay(ctx, process, &activeConnection{Connection: conn, idle: idle, pending: make(map[jsonrpc.ID]bool)})
 		if err != nil && ctx.Err() == nil {
 			_, _ = fmt.Fprintln(process.log, "mcp-bridge:", err)
 		}
-		s.close()
+		idle.Stop()
+		cancel()
 		b.mu.Lock()
 		delete(b.sessions, id)
 		b.mu.Unlock()
@@ -238,7 +235,7 @@ func (b *Server) newSession(id string, transport interface {
 // while messages flow and drops responses to requests the client cancelled.
 type activeConnection struct {
 	mcp.Connection
-	session *legacySession
+	idle    *time.Timer
 	mu      sync.Mutex
 	pending map[jsonrpc.ID]bool
 }
@@ -248,7 +245,7 @@ func (c *activeConnection) Read(ctx context.Context) (jsonrpc.Message, error) {
 	if err != nil {
 		return msg, err
 	}
-	c.session.touch()
+	c.idle.Reset(sessionTimeout)
 	req, ok := msg.(*jsonrpc.Request)
 	if !ok {
 		return msg, nil
@@ -281,23 +278,8 @@ func (c *activeConnection) Write(ctx context.Context, msg jsonrpc.Message) error
 			return nil
 		}
 	}
-	c.session.touch()
+	c.idle.Reset(sessionTimeout)
 	return c.Connection.Write(ctx, msg)
-}
-
-func (s *legacySession) touch() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.closing {
-		s.timer.Reset(s.timeout)
-	}
-}
-func (s *legacySession) close() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.closing = true
-	s.timer.Stop()
-	s.cancel()
 }
 
 func (b *Server) serveLegacy(w http.ResponseWriter, r *http.Request, id string, sse bool) {
@@ -318,7 +300,7 @@ func (b *Server) serveLegacy(w http.ResponseWriter, r *http.Request, id string, 
 		return
 	}
 	if !sse && r.Method == http.MethodDelete {
-		s.close()
+		s.cancel()
 		<-s.done
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -353,7 +335,7 @@ func (b *Server) serveSSE(w http.ResponseWriter, r *http.Request) {
 	}
 	select {
 	case <-r.Context().Done():
-		s.close()
+		s.cancel()
 		<-s.done
 	case <-s.done:
 	}
