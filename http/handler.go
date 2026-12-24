@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/holon-sh/mcp-bridge/internal/translate"
 	"github.com/holon-sh/mcp-bridge/proxy"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -121,6 +122,11 @@ func (b *currentBridge) serveHTTP(w http.ResponseWriter, r *http.Request, msg js
 			return
 		}
 		response, isResponse := message.(*jsonrpc.Response)
+		if isResponse {
+			if result := translate.Result(response.Result); result != nil {
+				response.Result = result
+			}
+		}
 		if isResponse && response.Error == nil && b.pinned && req.Method == proxy.MethodDiscover {
 			var result map[string]json.RawMessage
 			if json.Unmarshal(response.Result, &result) != nil || result == nil {
