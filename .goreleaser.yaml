@@ -6,8 +6,7 @@ builds:
     goos: [linux, darwin]
     goarch: [amd64, arm64]
     flags: [-trimpath]
-    ldflags:
-      - -s -w -X main.version={{.Version}}
+    ldflags: [-s -w]
 archives:
   - name_template: '{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}'
     files: [README.md, LICENSE]

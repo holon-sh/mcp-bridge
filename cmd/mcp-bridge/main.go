@@ -7,14 +7,11 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"runtime/debug"
 	"syscall"
 
+	"github.com/holon-sh/mcp-bridge/internal/translate"
 	"github.com/spf13/cobra"
 )
-
-// Set by GoReleaser from the release tag.
-var version string
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -26,15 +23,9 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, input io.ReadCloser, output io.WriteCloser, diagnostics io.Writer) error {
-	commandVersion := version
-	if commandVersion == "" {
-		if info, ok := debug.ReadBuildInfo(); ok {
-			commandVersion = info.Main.Version
-		}
-	}
 	root := &cobra.Command{
 		Use:               "mcp-bridge",
-		Version:           commandVersion,
+		Version:           translate.Bridge.Version,
 		Short:             "Connect MCP clients and servers across stdio and HTTP",
 		SilenceErrors:     true,
 		SilenceUsage:      true,
