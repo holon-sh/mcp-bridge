@@ -585,9 +585,9 @@ func connectCurrent(t *testing.T, remote http.Handler) mcp.Connection {
 }
 
 // callEcho calls echo as an MCP 2026-07-28 client over conn, with a tenant and a region.
-func callEcho(t *testing.T, conn mcp.Connection) *jsonrpc.Response {
+func callEcho(t *testing.T, conn mcp.Connection, tenant any) *jsonrpc.Response {
 	t.Helper()
-	params, _ := json.Marshal(map[string]any{"name": "echo", "arguments": map[string]any{"tenant": "acme", "region": "eu"}, "_meta": map[string]any{
+	params, _ := json.Marshal(map[string]any{"name": "echo", "arguments": map[string]any{"tenant": tenant, "region": "eu"}, "_meta": map[string]any{
 		mcp.MetaKeyProtocolVersion:    "2026-07-28",
 		mcp.MetaKeyClientInfo:         map[string]string{"name": "test", "version": "1"},
 		mcp.MetaKeyClientCapabilities: map[string]any{},
@@ -612,7 +612,7 @@ func TestStdioKeepsToolListing(t *testing.T) {
 	conn := connectCurrent(t, remote)
 	call := func() toolTraffic {
 		t.Helper()
-		if response := callEcho(t, conn); response.Error != nil {
+		if response := callEcho(t, conn, "acme"); response.Error != nil {
 			t.Fatalf("call: %v", response.Error)
 		}
 		return remote.seen()
@@ -644,9 +644,9 @@ func TestStdioRetriesStaleToolListing(t *testing.T) {
 		SetCacheable: func(_ context.Context, _ mcp.Request, c *mcp.Cacheable) { c.TTLMs = 3_600_000 },
 	}, map[string]string{"tenant": "Tenant"})
 	conn := connectCurrent(t, remote)
-	check := func(want toolTraffic, code int64) {
+	check := func(tenant any, want toolTraffic, code int64) {
 		t.Helper()
-		response := callEcho(t, conn)
+		response := callEcho(t, conn, tenant)
 		if wire, _ := response.Error.(*jsonrpc.Error); response.Error != nil && (wire == nil || wire.Code != code) || response.Error == nil && code != 0 {
 			t.Fatalf("call: %v, want code %d", response.Error, code)
 		}
@@ -654,14 +654,17 @@ func TestStdioRetriesStaleToolListing(t *testing.T) {
 			t.Fatalf("traffic %+v, want %+v", seen, want)
 		}
 	}
-	check(toolTraffic{lists: 1, calls: 1, headers: http.Header{"Mcp-Param-Tenant": {"acme"}}}, 0)
-	check(toolTraffic{lists: 1, calls: 2, headers: http.Header{"Mcp-Param-Tenant": {"acme"}}}, 0)
+	check("acme", toolTraffic{lists: 1, calls: 1, headers: http.Header{"Mcp-Param-Tenant": {"acme"}}}, 0)
+	check("acme", toolTraffic{lists: 1, calls: 2, headers: http.Header{"Mcp-Param-Tenant": {"acme"}}}, 0)
 	// The bridge learns of the new header from the remote's refusal of the old one, and sends the call again.
 	remote.setEcho(map[string]string{"tenant": "Org"})
-	check(toolTraffic{lists: 2, calls: 4, headers: http.Header{"Mcp-Param-Org": {"acme"}}}, 0)
+	check("acme", toolTraffic{lists: 2, calls: 4, headers: http.Header{"Mcp-Param-Org": {"acme"}}}, 0)
+	// An argument that cannot be sent in the header the kept listing gives it may be right for the current tool.
+	remote.setEcho(map[string]string{"region": "Region"})
+	check(map[string]string{"name": "acme"}, toolTraffic{lists: 3, calls: 5, headers: http.Header{"Mcp-Param-Region": {"eu"}}}, 0)
 	// A remote that refuses the headers of a fresh listing too answers the client after one retry.
 	remote.mu.Lock()
 	remote.dropHeaders = true
 	remote.mu.Unlock()
-	check(toolTraffic{lists: 3, calls: 6, headers: http.Header{"Mcp-Param-Org": {"acme"}}}, mcp.CodeHeaderMismatch)
+	check("acme", toolTraffic{lists: 4, calls: 7, headers: http.Header{"Mcp-Param-Region": {"eu"}}}, mcp.CodeHeaderMismatch)
 }

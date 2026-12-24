@@ -232,8 +232,8 @@ func (t *ToolHeaders) Validate(ctx context.Context, headers http.Header, call Re
 // SetHeaders sets the request metadata headers for req as [SetHeaders] does,
 // sending tools/list requests with request only if the kept listing does not
 // name the tool. kept reports whether the argument headers came from the kept
-// listing: if the server answers them with a header mismatch, the tool's
-// schema may have changed, so call Changed and set them again.
+// listing: if it fails, or the server answers them with a header mismatch, the
+// tool's schema may have changed, so call Changed and set them again.
 func (t *ToolHeaders) SetHeaders(ctx context.Context, headers http.Header, req *jsonrpc.Request, request func(context.Context, string, json.RawMessage) (json.RawMessage, error)) (kept bool, err error) {
 	err = setHeaders(headers, req, func(call Request) ([]headerArgument, error) {
 		if req.Method != MethodCallTool {

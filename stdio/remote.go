@@ -258,21 +258,24 @@ func (r *remoteConnection) Write(ctx context.Context, msg jsonrpc.Message) error
 	return nil
 }
 
-// writeCurrent sends a 2026-07-28 request with its request metadata headers. A
-// header mismatch against headers set from the kept tool listing may mean the
-// listing is stale, so it lists the tools again and sends the request once
-// more: the remote checks the headers before it handles the request.
+// writeCurrent sends a 2026-07-28 request with its request metadata headers. If
+// the kept tool listing gives an argument a header it cannot be sent in, or the
+// remote answers headers set from it with a header mismatch, the listing may be
+// stale, so it lists the tools again and tries once more: the remote checks the
+// headers before it handles the request.
 func (r *remoteConnection) writeCurrent(ctx context.Context, req *jsonrpc.Request) error {
-	send := func() (kept bool, err error) {
+	send := func() (stale bool, err error) {
 		headers := make(http.Header)
-		if kept, err = r.tools.SetHeaders(ctx, headers, req, r.request); err == nil {
-			err = r.Connection.Write(context.WithValue(ctx, remoteHeadersKey{}, headers), req)
+		kept, err := r.tools.SetHeaders(ctx, headers, req, r.request)
+		if err != nil {
+			return kept, err
 		}
-		return kept, err
+		err = r.Connection.Write(context.WithValue(ctx, remoteHeadersKey{}, headers), req)
+		var rpcErr *jsonrpc.Error
+		return kept && errors.As(err, &rpcErr) && rpcErr.Code == mcp.CodeHeaderMismatch, err
 	}
-	kept, err := send()
-	var rpcErr *jsonrpc.Error
-	if kept && errors.As(err, &rpcErr) && rpcErr.Code == mcp.CodeHeaderMismatch {
+	stale, err := send()
+	if stale {
 		r.tools.Changed()
 		_, err = send()
 	}
