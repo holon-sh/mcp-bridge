@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log/slog"
 	"maps"
 	"mime"
 	"net/http"
@@ -136,7 +135,6 @@ func (t legacyFallback) legacy(r *http.Request, request *jsonrpc.Request) (*http
 	version := versions[slices.IndexFunc(versions, IsLegacyVersion)]
 	client := mcp.NewClient(&info, &mcp.ClientOptions{
 		Capabilities: &mcp.ClientCapabilities{}, MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true},
-		Logger: slog.New(slog.DiscardHandler),
 	})
 	headers := r.Header.Clone()
 	maps.DeleteFunc(headers, func(key string, _ []string) bool {
@@ -151,7 +149,7 @@ func (t legacyFallback) legacy(r *http.Request, request *jsonrpc.Request) (*http
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}, mcp.DefaultMaxLineLength, func(base http.RoundTripper, next *http.Request) (*http.Response, error) {
-		maps.Copy(next.Header, headers.Clone())
+		maps.Copy(next.Header, headers)
 		response, err := base.RoundTrip(next)
 		if err != nil || next.Method != http.MethodPost || response.StatusCode < 400 || r.Context().Err() != nil {
 			return response, err
@@ -173,13 +171,9 @@ func (t legacyFallback) legacy(r *http.Request, request *jsonrpc.Request) (*http
 	var result any
 	switch request.Method {
 	case MethodDiscover:
-		capabilities := &mcp.ServerCapabilities{}
-		if initialized.Capabilities != nil && initialized.Capabilities.Tools != nil {
-			capabilities.Tools = &mcp.ToolCapabilities{}
-		}
 		result = &mcp.DiscoverResult{
 			SupportedVersions: []string{CurrentVersion},
-			Capabilities:      capabilities,
+			Capabilities:      &mcp.ServerCapabilities{Tools: translate.Capabilities(initialized.Capabilities).Tools},
 			Instructions:      initialized.Instructions,
 			Meta:              mcp.Meta{mcp.MetaKeyServerInfo: initialized.ServerInfo},
 		}
