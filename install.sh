@@ -28,17 +28,11 @@ main() {
     trap 'rm -rf "$temp"' EXIT
     trap 'exit 1' HUP INT TERM
 
-    if command -v gh >/dev/null 2>&1 && gh auth status --hostname github.com >/dev/null 2>&1; then
-        version=$(gh release view --repo "$repo" --json tagName --jq .tagName)
-        gh release download "$version" --repo "$repo" --dir "$temp" \
-            --pattern "$archive" --pattern checksums.txt
-    else
-        url=$(curl -LsSf -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest")
-        version=${url##*/}
-        for file in "$archive" checksums.txt; do
-            curl -LsSf "https://github.com/$repo/releases/download/$version/$file" -o "$temp/$file"
-        done
-    fi
+    url=$(curl -LsSf -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest")
+    version=${url##*/}
+    for file in "$archive" checksums.txt; do
+        curl -LsSf "https://github.com/$repo/releases/download/$version/$file" -o "$temp/$file"
+    done
     expected=$(awk -v file="$archive" '$2 == file {print $1}' "$temp/checksums.txt")
     actual=$($checksum "$temp/$archive")
     actual=${actual%% *}
@@ -47,7 +41,6 @@ main() {
         exit 1
     fi
     tar -xzf "$temp/$archive" -C "$temp" mcp-bridge
-    chmod 755 "$temp/mcp-bridge"
     mkdir -p "$directory"
     install -m 755 "$temp/mcp-bridge" "$directory/mcp-bridge"
     echo "Installed mcp-bridge $version to $directory/mcp-bridge"

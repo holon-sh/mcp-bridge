@@ -1,6 +1,7 @@
 package mcpstdio
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,8 +16,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-var errLegacyUpstream = errors.New("upstream uses legacy MCP")
-
 func requiresTranslation(ctx context.Context, remote *mcp.StreamableClientTransport, initialize *mcp.InitializeParams) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -28,34 +27,19 @@ func requiresTranslation(ctx context.Context, remote *mcp.StreamableClientTransp
 		}
 		return res, err
 	})
-	client := mcp.NewClient(initialize.ClientInfo, &mcp.ClientOptions{Capabilities: initialize.Capabilities, MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true}})
+	client := mcp.NewClient(initialize.ClientInfo, &mcp.ClientOptions{Capabilities: initialize.Capabilities})
 	var versions []string
 	var discoveryError error
+	var discoveryStatus int32
 	client.AddSendingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			if method == "initialize" {
-				if slices.ContainsFunc(versions, proxy.IsLegacyVersion) {
-					return nil, errLegacyUpstream
-				}
-				if discoveryError == nil {
-					return nil, proxy.UnsupportedVersion(proxy.CurrentVersion, versions)
-				}
-				var rpcErr *jsonrpc.Error
-				hasRPCError := errors.As(discoveryError, &rpcErr)
-				modernError := hasRPCError && (rpcErr.Code == mcp.CodeHeaderMismatch || rpcErr.Code == mcp.CodeMissingRequiredClientCapabilities || rpcErr.Code == mcp.CodeUnsupportedProtocolVersion)
-				code := status.Load()
-				if modernError || code == http.StatusUnauthorized || code == http.StatusForbidden || code == http.StatusTooManyRequests || code >= 500 {
-					return nil, discoveryError
-				}
-				if code >= 400 || (hasRPCError && rpcErr.Code == jsonrpc.CodeMethodNotFound) {
-					return nil, errLegacyUpstream
-				}
-				return nil, discoveryError
+				return nil, cmp.Or[error](discoveryError, proxy.UnsupportedVersion(proxy.CurrentVersion, versions))
 			}
 			// Connect only sends discovery here: initialize is intercepted above,
 			// and this probe has no notification handlers that open subscriptions.
 			result, err := next(ctx, method, req)
-			discoveryError = err
+			discoveryError, discoveryStatus = err, status.Load()
 			var rpcErr *jsonrpc.Error
 			if errors.As(err, &rpcErr) && rpcErr.Code == mcp.CodeUnsupportedProtocolVersion {
 				var data mcp.UnsupportedProtocolVersionData
@@ -69,14 +53,24 @@ func requiresTranslation(ctx context.Context, remote *mcp.StreamableClientTransp
 		}
 	})
 	session, err := client.Connect(ctx, transport, &mcp.ClientSessionOptions{ProtocolVersion: proxy.CurrentVersion})
-	if errors.Is(err, errLegacyUpstream) {
+	legacy := slices.ContainsFunc(versions, proxy.IsLegacyVersion)
+	if err == nil {
+		defer session.Close()
+		return !legacy, nil
+	}
+	if legacy {
 		return false, nil
 	}
-	if err != nil {
+	var rpcErr *jsonrpc.Error
+	hasRPCError := errors.As(err, &rpcErr)
+	modernError := hasRPCError && (rpcErr.Code == mcp.CodeHeaderMismatch || rpcErr.Code == mcp.CodeMissingRequiredClientCapabilities || rpcErr.Code == mcp.CodeUnsupportedProtocolVersion)
+	if modernError || discoveryStatus == http.StatusUnauthorized || discoveryStatus == http.StatusForbidden || discoveryStatus == http.StatusTooManyRequests || discoveryStatus >= 500 {
 		return false, err
 	}
-	defer session.Close()
-	return !slices.ContainsFunc(versions, proxy.IsLegacyVersion), nil
+	if discoveryStatus >= 400 || (hasRPCError && rpcErr.Code == jsonrpc.CodeMethodNotFound) {
+		return false, nil
+	}
+	return false, err
 }
 
 type replayConnection struct {

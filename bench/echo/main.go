@@ -20,12 +20,8 @@ func main() {
 	current := flag.Bool("current", false, "serve MCP 2026-07-28 alone, statelessly")
 	flag.Parse()
 	var options *mcp.ServerOptions
-	var handling *mcp.StreamableHTTPOptions
 	if *current {
 		options = &mcp.ServerOptions{SupportedProtocolVersions: []string{"2026-07-28"}}
-	}
-	if *stateless || *current {
-		handling = &mcp.StreamableHTTPOptions{Stateless: true}
 	}
 	server := mcp.NewServer(&mcp.Implementation{Name: "echo", Version: "1"}, options)
 	mcp.AddTool(server, &mcp.Tool{Name: "echo", Description: "Answers with the text it is given"},
@@ -46,6 +42,7 @@ func main() {
 	}
 	fmt.Printf("http://%s/mcp\n", listener.Addr())
 	mux := http.NewServeMux()
-	mux.Handle("/mcp", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, handling))
+	mux.Handle("/mcp", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
+		&mcp.StreamableHTTPOptions{Stateless: *stateless || *current}))
 	log.Fatal(http.Serve(listener, mux))
 }

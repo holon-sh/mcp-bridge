@@ -12,7 +12,6 @@ permissions:
   contents: read
 concurrency:
   group: release-${{ inputs.version || github.ref }}
-  cancel-in-progress: false
 jobs:
   checks:
     uses: ./.github/workflows/ci.yml

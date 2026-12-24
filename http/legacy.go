@@ -3,7 +3,6 @@ package mcphttp
 import (
 	"bytes"
 	"cmp"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -86,8 +85,15 @@ func legacyLifecycle(server *mcp.Server) http.Handler {
 
 func initializeLegacy(w http.ResponseWriter, r *http.Request, next http.Handler, request *jsonrpc.Request) {
 	params, _ := json.Marshal(&mcp.DiscoverParams{Meta: clientMeta()})
-	result, ok := query(w, r, next, request.ID, proxy.MethodDiscover, params)
-	if !ok {
+	discovery := httptest.NewRecorder()
+	next.ServeHTTP(discovery, currentRequest(r, &jsonrpc.Request{ID: request.ID, Method: proxy.MethodDiscover, Params: params}))
+	reply := recordedReply(discovery)
+	switch {
+	case reply == nil && discovery.Code == http.StatusOK:
+		WriteError(w, 502, request.ID, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "invalid server/discover reply"})
+		return
+	case reply == nil || reply.Error != nil:
+		copyResponse(w, discovery)
 		return
 	}
 	var discovered struct {
@@ -99,7 +105,7 @@ func initializeLegacy(w http.ResponseWriter, r *http.Request, next http.Handler,
 	var upstream struct {
 		Capabilities map[string]json.RawMessage `json:"capabilities"`
 	}
-	if json.Unmarshal(result, &discovered) != nil || json.Unmarshal(result, &upstream) != nil {
+	if json.Unmarshal(reply.Result, &discovered) != nil || json.Unmarshal(reply.Result, &upstream) != nil {
 		WriteError(w, 502, request.ID, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "invalid server/discover result"})
 		return
 	}
@@ -140,7 +146,7 @@ func forwardLegacy(w http.ResponseWriter, r *http.Request, next http.Handler, to
 	_ = json.Unmarshal(bridge, &meta)
 	params["_meta"], _ = json.Marshal(meta)
 	request.Params, _ = json.Marshal(params)
-	r = currentRequest(r.Context(), r, request)
+	r = currentRequest(r, request)
 	err := proxy.SetToolHeaders(r.Header, request, nil)
 	if err == nil && request.Method == proxy.MethodCallTool {
 		call := proxy.Request{Message: request, Params: params, Meta: meta}
@@ -173,6 +179,7 @@ func (w *legacyResults) WriteHeader(status int) {
 }
 
 func (w *legacyResults) Write(data []byte) (int, error) {
+	w.Header().Del("Content-Length")
 	w.body = append(w.body, data...)
 	if !stream(w.Header()) || bytes.IndexByte(data, '\n') < 0 {
 		return len(data), nil
@@ -190,7 +197,10 @@ func (w *legacyResults) Write(data []byte) (int, error) {
 	return len(data), err
 }
 
-func (w *legacyResults) Flush() { _ = http.NewResponseController(w.ResponseWriter).Flush() }
+func (w *legacyResults) Flush() {
+	w.Header().Del("Content-Length")
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
+}
 
 func (w *legacyResults) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
@@ -202,11 +212,7 @@ func stream(header http.Header) bool {
 }
 
 func (w *legacyResults) legacy(message []byte) []byte {
-	decode, frame := decodeResponse, "%s"
-	if stream(w.Header()) {
-		decode, frame = streamReply, "data: %s\n\n"
-	}
-	reply := decode(message)
+	reply := decodeReply(w.Header(), message)
 	if reply == nil {
 		return message
 	}
@@ -216,22 +222,10 @@ func (w *legacyResults) legacy(message []byte) []byte {
 	}
 	reply.Result = result
 	data, _ := jsonrpc.EncodeMessage(reply)
-	return fmt.Appendf(nil, frame, data)
-}
-
-func query(w http.ResponseWriter, r *http.Request, handler http.Handler, id jsonrpc.ID, method string, params json.RawMessage) (json.RawMessage, bool) {
-	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, currentRequest(r.Context(), r, &jsonrpc.Request{ID: id, Method: method, Params: params}))
-	reply := recordedReply(response)
-	switch {
-	case reply != nil && reply.Error == nil:
-		return reply.Result, true
-	case reply == nil && response.Code == http.StatusOK:
-		WriteError(w, 502, id, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "invalid " + method + " reply"})
-	default:
-		copyResponse(w, response)
+	if stream(w.Header()) {
+		return fmt.Appendf(nil, "data: %s\n\n", data)
 	}
-	return nil, false
+	return data
 }
 
 func copyResponse(w http.ResponseWriter, response *httptest.ResponseRecorder) {
@@ -240,38 +234,29 @@ func copyResponse(w http.ResponseWriter, response *httptest.ResponseRecorder) {
 	_, _ = response.Body.WriteTo(w)
 }
 
-func currentRequest(ctx context.Context, r *http.Request, request *jsonrpc.Request) *http.Request {
-	r = r.Clone(ctx)
+func currentRequest(r *http.Request, request *jsonrpc.Request) *http.Request {
+	r = r.Clone(r.Context())
 	maps.DeleteFunc(r.Header, func(key string, _ []string) bool { return strings.HasPrefix(strings.ToLower(key), "mcp-") })
 	r.Header.Set(proxy.HeaderProtocolVersion, proxy.CurrentVersion)
 	r.Header.Set(proxy.HeaderMethod, request.Method)
-	setBody(r, request)
-	return r
-}
-
-func setBody(r *http.Request, request *jsonrpc.Request) {
 	body, _ := jsonrpc.EncodeMessage(request)
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.ContentLength = int64(len(body))
+	return r
 }
 
 func recordedReply(response *httptest.ResponseRecorder) *jsonrpc.Response {
 	if response.Code != http.StatusOK {
 		return nil
 	}
-	body := response.Body.Bytes()
-	if !stream(response.Header()) {
-		return decodeResponse(body)
+	return decodeReply(response.Header(), response.Body.Bytes())
+}
+
+func decodeReply(header http.Header, body []byte) *jsonrpc.Response {
+	if stream(header) {
+		return remote.Reply(bytes.NewReader(body), math.MaxInt)
 	}
-	return streamReply(body)
-}
-
-func streamReply(body []byte) *jsonrpc.Response {
-	return remote.Reply(bytes.NewReader(body), math.MaxInt)
-}
-
-func decodeResponse(data []byte) *jsonrpc.Response {
-	message, _ := jsonrpc.DecodeMessage(bytes.TrimSpace(data))
+	message, _ := jsonrpc.DecodeMessage(bytes.TrimSpace(body))
 	reply, _ := message.(*jsonrpc.Response)
 	return reply
 }
