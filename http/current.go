@@ -240,17 +240,11 @@ func (b *currentBridge) begin(ctx context.Context, request proxy.Request, header
 	}
 	// A request that carries trace context in its headers replaces any in _meta.
 	if header.Get("Traceparent") != "" {
-		if meta == nil {
-			meta = map[string]json.RawMessage{}
-		}
 		for _, key := range traceContextKeys {
 			delete(meta, key)
 			if values := header.Values(key); len(values) > 0 {
 				meta[key], _ = json.Marshal(strings.Join(values, ","))
 			}
-		}
-		if params == nil {
-			params = map[string]json.RawMessage{}
 		}
 		params["_meta"], _ = json.Marshal(meta)
 	}
