@@ -97,9 +97,9 @@ The last two tables are from three later runs, with the load average between 7 a
   and 8ba99a3 it reuses them, leaving fewer than 100 sockets in TIME_WAIT after about 45,000 calls. `run.sh` waits for
   TIME_WAIT sockets to close before the next bridge.
 - **Checks.** Called as an MCP 2026-07-28 client, mcp-bridge checks each `tools/call`'s `x-mcp-header` arguments
-  against the tool's schema. In connect it lists the server's tools before every call to do so: two HTTP requests to
-  the server a call, where mcp-remote sends one. serve did the same at 8bf3fa2, the commit of its 2026-07-28 row; since
-  122855c it keeps the listing between calls.
+  against the tool's schema. In connect, at 122855c, the commit of its 2026-07-28 row, it listed the server's tools
+  before every call to do so: two HTTP requests to the server a call, where mcp-remote sends one. serve did the same at
+  8bf3fa2, the commit of its 2026-07-28 row. Both now keep the listing between calls, serve since 122855c.
 
 ## How each bridge is run
 
