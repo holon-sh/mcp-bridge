@@ -623,13 +623,34 @@ func TestProxyProcess(t *testing.T) {
 				}
 			}
 		}()
-		transport = &mcp.IOTransport{Reader: input, Writer: os.Stdout}
+		transport = &mcp.IOTransport{Reader: input, Writer: legacyOutput{os.Stdout}}
 	}
 	if err := server.Run(context.Background(), transport); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 	os.Exit(0)
+}
+
+// legacyOutput drops the result fields that MCP 2026-07-28 introduced, which
+// the Go SDK adds to every answer to a 2026-07-28 request.
+type legacyOutput struct{ *os.File }
+
+func (o legacyOutput) Write(line []byte) (int, error) {
+	var message, result map[string]json.RawMessage
+	_ = json.Unmarshal(line, &message)
+	if json.Unmarshal(message["result"], &result) == nil {
+		for _, field := range []string{"resultType", "cacheScope", "ttlMs"} {
+			delete(result, field)
+		}
+		message["result"], _ = json.Marshal(result)
+		legacy, _ := json.Marshal(message)
+		if _, err := o.File.Write(append(legacy, '\n')); err != nil {
+			return 0, err
+		}
+		return len(line), nil
+	}
+	return o.File.Write(line)
 }
 
 func fixtureServer(versions ...string) *mcp.Server {
