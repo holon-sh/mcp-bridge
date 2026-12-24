@@ -68,7 +68,7 @@ func main() {
 	for _, r := range results {
 		slices.Sort(r.ms)
 		slices.Sort(r.calls)
-		fmt.Printf("%-10s %-28s %s (%s to %s)  %6.0f calls/s (%.0f to %.0f)  %d runs, %d calls failed\n", r.direction, r.name,
+		fmt.Printf("%-18s %-28s %s (%s to %s)  %6.0f calls/s (%.0f to %.0f)  %d runs, %d calls failed\n", r.direction, r.name,
 			written(median(r.ms)), written(r.ms[0]), written(r.ms[len(r.ms)-1]),
 			median(r.calls), r.calls[0], r.calls[len(r.calls)-1], len(r.ms), r.failed)
 	}
