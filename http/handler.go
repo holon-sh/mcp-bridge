@@ -24,11 +24,9 @@ func (b *currentBridge) serveHTTP(w http.ResponseWriter, r *http.Request, msg js
 		http.Error(w, "method not allowed", 405)
 		return
 	}
-	select {
-	case <-b.stopping:
+	if b.ctx.Err() != nil {
 		http.Error(w, "MCP process stopped", 503)
 		return
-	default:
 	}
 	if !accepts(r.Header, "application/json") || !accepts(r.Header, "text/event-stream") {
 		http.Error(w, "Accept must include application/json and text/event-stream", 406)
