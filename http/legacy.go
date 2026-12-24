@@ -173,6 +173,7 @@ func (w *legacyResults) WriteHeader(status int) {
 }
 
 func (w *legacyResults) Write(data []byte) (int, error) {
+	w.Header().Del("Content-Length")
 	w.body = append(w.body, data...)
 	if !stream(w.Header()) || bytes.IndexByte(data, '\n') < 0 {
 		return len(data), nil
@@ -190,7 +191,10 @@ func (w *legacyResults) Write(data []byte) (int, error) {
 	return len(data), err
 }
 
-func (w *legacyResults) Flush() { _ = http.NewResponseController(w.ResponseWriter).Flush() }
+func (w *legacyResults) Flush() {
+	w.Header().Del("Content-Length")
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
+}
 
 func (w *legacyResults) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
