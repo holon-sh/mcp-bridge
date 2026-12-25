@@ -121,9 +121,7 @@ func (b *currentBridge) serveHTTP(w http.ResponseWriter, r *http.Request, msg js
 		}
 		response, isResponse := message.(*jsonrpc.Response)
 		if isResponse {
-			if result := translate.Result(response.Result); result != nil {
-				response.Result = result
-			}
+			response.Result = translate.Result(response.Result)
 		}
 		if isResponse && response.Error == nil && b.pinned && req.Method == proxy.MethodDiscover {
 			var result map[string]json.RawMessage

@@ -217,7 +217,7 @@ func (w *legacyResults) legacy(message []byte) []byte {
 		return message
 	}
 	result := translate.StructuredOutput(reply.Result)
-	if result == nil {
+	if bytes.Equal(result, reply.Result) {
 		return message
 	}
 	reply.Result = result
