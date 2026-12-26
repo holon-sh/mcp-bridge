@@ -107,10 +107,14 @@ func (b *legacyBridge) connect(ctx context.Context, remote *mcp.StreamableClient
 			}
 			switch method {
 			case "notifications/resources/updated":
-				id, _ := jsonrpc.MakeID(req.GetParams().GetMeta()[mcp.MetaKeySubscriptionID])
+				update := req.GetParams().(*mcp.ResourceUpdatedNotificationParams)
+				if update == nil {
+					return result, nil
+				}
+				id, _ := jsonrpc.MakeID(update.Meta[mcp.MetaKeySubscriptionID])
 				b.subMu.Lock()
 				sub := b.listens[id]
-				active := sub != nil && sub == b.subscriptions[req.GetParams().(*mcp.ResourceUpdatedNotificationParams).URI]
+				active := sub != nil && sub == b.subscriptions[update.URI]
 				b.subMu.Unlock()
 				if !active {
 					return result, nil

@@ -214,6 +214,8 @@ func TestStdioSubscriptions(t *testing.T) {
 					defer cancel()
 					stopStream <- cancel
 					r = r.WithContext(ctx)
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprint(w, "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\"}\n\n")
 				}
 				handler.ServeHTTP(w, r)
 			}), &mcp.ClientOptions{ResourceUpdatedHandler: func(_ context.Context, r *mcp.ResourceUpdatedNotificationRequest) { updates <- r.Params }}, "2025-11-25")
