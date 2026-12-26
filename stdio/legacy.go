@@ -95,40 +95,32 @@ func (b *legacyBridge) connect(ctx context.Context, remote *mcp.StreamableClient
 		return err
 	}
 	observer := &legacyUpstream{Connection: upstream, bridge: b}
+	notify := func(ctx context.Context, method string, params mcp.Params) {
+		delete(params.GetMeta(), mcp.MetaKeySubscriptionID)
+		raw, _ := json.Marshal(params)
+		if err := b.local.Write(ctx, &jsonrpc.Request{Method: method, Params: raw}); err != nil {
+			b.cancel(err)
+		}
+	}
 	client := mcp.NewClient(params.ClientInfo, &mcp.ClientOptions{
 		Capabilities:   &mcp.ClientCapabilities{Extensions: translate.AppExtension(params.Capabilities.Extensions)},
 		MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true},
-	})
-	client.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
-		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			result, err := next(ctx, method, req)
-			if err != nil {
-				return nil, err
+		ProgressNotificationHandler: func(ctx context.Context, req *mcp.ProgressNotificationClientRequest) {
+			notify(ctx, "notifications/progress", req.Params)
+		},
+		ResourceUpdatedHandler: func(ctx context.Context, req *mcp.ResourceUpdatedNotificationRequest) {
+			if req.Params == nil {
+				return
 			}
-			switch method {
-			case "notifications/resources/updated":
-				update := req.GetParams().(*mcp.ResourceUpdatedNotificationParams)
-				if update == nil {
-					return result, nil
-				}
-				id, _ := jsonrpc.MakeID(update.Meta[mcp.MetaKeySubscriptionID])
-				b.subMu.Lock()
-				sub := b.listens[id]
-				active := sub != nil && sub == b.subscriptions[update.URI]
-				b.subMu.Unlock()
-				if !active {
-					return result, nil
-				}
-				fallthrough
-			case "notifications/progress":
-				delete(req.GetParams().GetMeta(), mcp.MetaKeySubscriptionID)
-				raw, _ := json.Marshal(req.GetParams())
-				if err := b.local.Write(ctx, &jsonrpc.Request{Method: method, Params: raw}); err != nil {
-					b.cancel(err)
-				}
+			id, _ := jsonrpc.MakeID(req.Params.Meta[mcp.MetaKeySubscriptionID])
+			b.subMu.Lock()
+			sub := b.listens[id]
+			active := sub != nil && sub == b.subscriptions[req.Params.URI]
+			b.subMu.Unlock()
+			if active {
+				notify(ctx, "notifications/resources/updated", req.Params)
 			}
-			return result, nil
-		}
+		},
 	})
 	b.session, err = client.Connect(ctx, connectionTransport{observer}, &mcp.ClientSessionOptions{ProtocolVersion: proxy.CurrentVersion})
 	if err != nil {
