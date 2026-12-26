@@ -186,33 +186,34 @@ func (b *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (b *Server) newSession(id string, transport interface {
 	mcp.Transport
 	http.Handler
-}) (s *legacySession, err error) {
+}) (*legacySession, error) {
 	b.mu.Lock()
 	if b.ctx.Err() != nil || len(b.sessions) >= proxy.MaxRequests {
 		b.mu.Unlock()
 		return nil, errors.New("MCP session limit exceeded or bridge stopped")
 	}
 	ctx, cancel := context.WithCancel(b.ctx)
-	s = &legacySession{transport: transport, cancel: cancel, done: make(chan struct{})}
+	s := &legacySession{transport: transport, cancel: cancel, done: make(chan struct{})}
 	b.sessions[id] = s
 	b.work.Add(1)
 	b.mu.Unlock()
-	defer func() {
-		if err != nil {
-			cancel()
-			b.mu.Lock()
-			delete(b.sessions, id)
-			b.mu.Unlock()
-		}
-		b.work.Done()
-	}()
+	defer b.work.Done()
+	end := func() {
+		cancel()
+		b.mu.Lock()
+		delete(b.sessions, id)
+		b.mu.Unlock()
+		close(s.done)
+	}
 	process, err := startProcess(ctx, b.command())
 	if err != nil {
+		end()
 		return nil, err
 	}
 	conn, err := transport.Connect(ctx)
 	if err != nil {
 		process.Close()
+		end()
 		return nil, err
 	}
 	b.work.Go(func() {
@@ -222,11 +223,7 @@ func (b *Server) newSession(id string, transport interface {
 			_, _ = fmt.Fprintln(process.log, "mcp-bridge:", err)
 		}
 		idle.Stop()
-		cancel()
-		b.mu.Lock()
-		delete(b.sessions, id)
-		b.mu.Unlock()
-		close(s.done)
+		end()
 	})
 	return s, nil
 }
@@ -333,10 +330,6 @@ func (b *Server) serveSSE(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not start MCP session", 503)
 		return
 	}
-	select {
-	case <-r.Context().Done():
-		s.cancel()
-		<-s.done
-	case <-s.done:
-	}
+	context.AfterFunc(r.Context(), s.cancel)
+	<-s.done
 }
