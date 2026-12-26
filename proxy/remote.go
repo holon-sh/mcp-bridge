@@ -90,7 +90,7 @@ func (t legacyFallback) RoundTrip(r *http.Request) (*http.Response, error) {
 	if reply == nil || stream {
 		return response, nil
 	}
-	if result := translate.Result(reply.Result); result != nil {
+	if result := translate.Result(reply.Result); !bytes.Equal(result, reply.Result) {
 		reply.Result = result
 		body, _ := jsonrpc.EncodeMessage(reply)
 		_ = originalBody.Close()
@@ -200,10 +200,8 @@ func (t legacyFallback) legacy(r *http.Request, request *jsonrpc.Request) (*http
 		}
 		reply.Error = wire
 	} else {
-		reply.Result, _ = json.Marshal(result)
-		if current := translate.Result(reply.Result); current != nil {
-			reply.Result = current
-		}
+		data, _ := json.Marshal(result)
+		reply.Result = translate.Result(data)
 	}
 	body, _ := jsonrpc.EncodeMessage(reply)
 	return &http.Response{
