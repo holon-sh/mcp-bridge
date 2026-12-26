@@ -22,7 +22,6 @@ type processConnection struct {
 	stdin   *os.File
 	log     io.Writer
 	exited  chan struct{}
-	once    sync.Once
 	writeMu sync.Mutex
 }
 
@@ -72,17 +71,15 @@ func (p *processConnection) Write(ctx context.Context, msg jsonrpc.Message) erro
 // Close closes the process's input, then signals its process group with
 // SIGTERM and then SIGKILL until it exits.
 func (p *processConnection) Close() error {
-	p.once.Do(func() {
-		_ = p.stdin.Close()
-		for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL} {
-			select {
-			case <-p.exited:
-			case <-time.After(shutdownGrace):
-				signal(p.cmd, sig)
-			}
+	_ = p.stdin.Close()
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL} {
+		select {
+		case <-p.exited:
+		case <-time.After(shutdownGrace):
+			signal(p.cmd, sig)
 		}
-		<-p.exited
-		_ = p.Connection.Close()
-	})
+	}
+	<-p.exited
+	_ = p.Connection.Close()
 	return nil
 }
