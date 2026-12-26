@@ -136,8 +136,7 @@ func (b *currentBridge) serveHTTP(w http.ResponseWriter, r *http.Request, msg js
 		if isResponse && !streaming {
 			w.Header().Set("Content-Type", "application/json")
 			status := http.StatusOK
-			var wire *jsonrpc.Error
-			if errors.As(response.Error, &wire) {
+			if wire, ok := errors.AsType[*jsonrpc.Error](response.Error); ok {
 				status = cmp.Or(proxy.ErrorStatus(wire.Code), status)
 			}
 			w.WriteHeader(status)
@@ -163,9 +162,8 @@ func ReadMessage(w http.ResponseWriter, r *http.Request, maxBytes int64) jsonrpc
 	}
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBytes))
 	if err != nil {
-		var limit *http.MaxBytesError
 		status := http.StatusBadRequest
-		if errors.As(err, &limit) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			status = http.StatusRequestEntityTooLarge
 		}
 		http.Error(w, "invalid request body", status)
@@ -199,8 +197,7 @@ func WriteError(w http.ResponseWriter, status int, id jsonrpc.ID, issue *jsonrpc
 }
 
 func writeHeaderError(w http.ResponseWriter, id jsonrpc.ID, err error) {
-	var wire *jsonrpc.Error
-	if errors.As(err, &wire) {
+	if wire, ok := errors.AsType[*jsonrpc.Error](err); ok {
 		WriteError(w, 400, id, wire)
 		return
 	}

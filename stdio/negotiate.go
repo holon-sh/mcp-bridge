@@ -40,8 +40,7 @@ func requiresTranslation(ctx context.Context, remote *mcp.StreamableClientTransp
 			// and this probe has no notification handlers that open subscriptions.
 			result, err := next(ctx, method, req)
 			discoveryError, discoveryStatus = err, status.Load()
-			var rpcErr *jsonrpc.Error
-			if errors.As(err, &rpcErr) && rpcErr.Code == mcp.CodeUnsupportedProtocolVersion {
+			if rpcErr, ok := errors.AsType[*jsonrpc.Error](err); ok && rpcErr.Code == mcp.CodeUnsupportedProtocolVersion {
 				var data mcp.UnsupportedProtocolVersionData
 				_ = json.Unmarshal(rpcErr.Data, &data)
 				versions = data.Supported
@@ -61,8 +60,7 @@ func requiresTranslation(ctx context.Context, remote *mcp.StreamableClientTransp
 	if legacy {
 		return false, nil
 	}
-	var rpcErr *jsonrpc.Error
-	hasRPCError := errors.As(err, &rpcErr)
+	rpcErr, hasRPCError := errors.AsType[*jsonrpc.Error](err)
 	modernError := hasRPCError && (rpcErr.Code == mcp.CodeHeaderMismatch || rpcErr.Code == mcp.CodeMissingRequiredClientCapabilities || rpcErr.Code == mcp.CodeUnsupportedProtocolVersion)
 	if modernError || discoveryStatus == http.StatusUnauthorized || discoveryStatus == http.StatusForbidden || discoveryStatus == http.StatusTooManyRequests || discoveryStatus >= 500 {
 		return false, err
