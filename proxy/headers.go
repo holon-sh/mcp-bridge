@@ -40,6 +40,14 @@ type headerProperty struct {
 	Properties map[string]headerProperty `json:"properties"`
 }
 
+func (p *headerProperty) UnmarshalJSON(schema []byte) error {
+	if text := string(schema); text == "true" || text == "false" {
+		return nil
+	}
+	type object headerProperty
+	return json.Unmarshal(schema, (*object)(p))
+}
+
 // headerArgument is a request argument and the MCP HTTP header that carries it.
 type headerArgument struct {
 	name  string

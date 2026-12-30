@@ -89,7 +89,7 @@ func TestArgumentHeadersBoundPagination(t *testing.T) {
 }
 
 func TestSetToolHeaders(t *testing.T) {
-	schema := json.RawMessage(`{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Region"}}}`)
+	schema := json.RawMessage(`{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Region"},"payload":true}}`)
 	for _, test := range []struct {
 		method, params string
 		want           http.Header
