@@ -41,8 +41,7 @@ type headerProperty struct {
 }
 
 func (p *headerProperty) UnmarshalJSON(schema []byte) error {
-	var boolean bool
-	if json.Unmarshal(schema, &boolean) == nil {
+	if text := string(schema); text == "true" || text == "false" {
 		return nil
 	}
 	type object headerProperty
