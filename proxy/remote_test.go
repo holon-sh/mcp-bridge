@@ -37,7 +37,7 @@ func TestNativeDiscoveryStreams(t *testing.T) {
 			Header:     http.Header{"Content-Type": {"text/event-stream; charset=utf-8"}},
 			Body:       io.NopCloser(io.MultiReader(strings.NewReader(events), unsent)),
 		}, nil
-	}))
+	}), proxy.MaxMessageBytes)
 	notifications, _ := http.NewRequest(http.MethodGet, "https://example.com", nil)
 	for _, r := range []*http.Request{legacyRequest(t, "https://example.com", "server/discover", "alice"), notifications} {
 		response, err := transport.RoundTrip(r)
@@ -54,7 +54,7 @@ func legacyTestTransport(t *testing.T, handler http.HandlerFunc) (http.RoundTrip
 	t.Helper()
 	upstream := httptest.NewTLSServer(handler)
 	t.Cleanup(upstream.Close)
-	return proxy.NewRemoteTransport(upstream.Client().Transport), upstream.URL
+	return proxy.NewRemoteTransport(upstream.Client().Transport, 1<<10), upstream.URL
 }
 
 func legacyTestRejectCurrent(handler http.Handler) http.HandlerFunc {
@@ -233,7 +233,15 @@ func TestLegacyCompatibility(t *testing.T) {
 	}
 }
 
+func numbered(text string) (value any) {
+	decoder := json.NewDecoder(strings.NewReader(text))
+	decoder.UseNumber()
+	_ = decoder.Decode(&value)
+	return value
+}
+
 func TestLegacyServerAnswers(t *testing.T) {
+	result := `{"content":[{"type":"text","text":"` + strings.Repeat("legacy ", 1<<10) + `"}],"structuredContent":{"id":9007199254740993},"ttlMs":0,"cacheScope":""}`
 	const discovery = `{"jsonrpc":"2.0","id":1,"result":{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"legacy","version":"1"}},"resultType":"complete","cacheScope":"private","ttlMs":0}}`
 	for _, tc := range []struct {
 		name   string
@@ -259,21 +267,32 @@ func TestLegacyServerAnswers(t *testing.T) {
 		{name: "discovery authentication", method: "server/discover", status: 401, body: `{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"method not found"}}`},
 		{
 			name: "legacy result", status: 200, body: `{"jsonrpc":"2.0","id":1,"result":{"content":[]}}`,
-			want: `{"jsonrpc":"2.0","id":1,"result":{"cacheScope":"private","content":[],"resultType":"complete","ttlMs":0}}`,
+			want: `{"jsonrpc":"2.0","id":1,"result":{"content":[],"cacheScope":"private","resultType":"complete","ttlMs":0}}`,
 		},
 		{name: "native discovery", method: "server/discover", status: 200, body: `{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"resources":{},"tools":{"listChanged":true}}}}`},
 		{name: "oversized ordinary answer", status: 200, body: strings.Repeat("ordinary upstream answer", mcp.DefaultMaxLineLength/10)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls, executions atomic.Int32
-			provider := legacyTestProvider(func(w http.ResponseWriter, _ *http.Request, req *jsonrpc.Request) {
+			ponged := make(chan *jsonrpc.Response, 1)
+			provider := legacyTestProvider(func(w http.ResponseWriter, _ *http.Request, _ *jsonrpc.Request) {
 				executions.Add(1)
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"jsonrpc": "2.0", "id": req.ID.Raw(), "result": &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "legacy"}}},
-				})
+				w.Header().Set("Content-Type", "text/event-stream")
+				io.WriteString(w, "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"level\":\"info\",\"data\":\"working\"}}\n\n"+
+					"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"ping-1\",\"method\":\"ping\"}\n\n")
+				w.(http.Flusher).Flush()
+				if pong := <-ponged; pong.ID.Raw() != "ping-1" || string(pong.Result) != "{}" {
+					t.Errorf("ping answered with %+v", pong)
+				}
+				io.WriteString(w, "event: message\ndata: {\"result\":"+result+",\ndata: \"jsonrpc\":\"2.0\",\"id\":1}\n\n")
 			})
 			transport, endpoint := legacyTestTransport(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Mcp-Protocol-Version") != proxy.CurrentVersion {
+					if pong, ok := mcphttp.ReadMessage(w, r, mcp.DefaultMaxLineLength).(*jsonrpc.Response); ok {
+						ponged <- pong
+						w.WriteHeader(http.StatusAccepted)
+						return
+					}
 					provider.ServeHTTP(w, r)
 					return
 				}
@@ -292,9 +311,8 @@ func TestLegacyServerAnswers(t *testing.T) {
 			defer response.Body.Close()
 			body, err := io.ReadAll(response.Body)
 			if tc.legacy {
-				var got, want any
-				_ = json.Unmarshal(body, &got)
-				_ = json.Unmarshal([]byte(cmp.Or(tc.want, `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"legacy"}],"resultType":"complete","cacheScope":"private","ttlMs":0}}`)), &want)
+				current := strings.TrimSuffix(result, "}") + `,"resultType":"complete","cacheScope":"private","ttlMs":0}`
+				got, want := numbered(string(body)), numbered(cmp.Or(tc.want, `{"jsonrpc":"2.0","id":1,"result":`+current+`}`))
 				if err != nil || response.StatusCode != 200 || !reflect.DeepEqual(got, want) || calls.Load() != 1 || executions.Load() > 1 {
 					t.Fatalf("not asked once in a legacy session: %d %s, calls %d, executions %d, error %v", response.StatusCode, body, calls.Load(), executions.Load(), err)
 				}
@@ -363,6 +381,7 @@ func TestLegacyHTTPRejections(t *testing.T) {
 		status      int
 	}{
 		{stage: "initialize", status: 401, body: `{"error":"invalid_token"}`},
+		{stage: "initialize", status: 200, body: `{"jsonrpc":"2.0","id":"initialize","result":{"protocolVersion":"2025-06-18","instructions":"` + strings.Repeat("over the limit ", 1<<10) + `"}}`},
 		{stage: "tools/call", status: 503, body: strings.Repeat("unavailable", mcp.DefaultMaxLineLength/10)},
 		{stage: "tools/call", status: 307},
 	} {
@@ -388,7 +407,7 @@ func TestLegacyHTTPRejections(t *testing.T) {
 			response, err := transport.RoundTrip(legacyRequest(t, endpoint, "tools/call", "alice"))
 			if tc.status < 400 {
 				if err == nil {
-					t.Fatalf("returned redirect %d", response.StatusCode)
+					t.Fatalf("returned %d", response.StatusCode)
 				}
 				return
 			}

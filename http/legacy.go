@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
-	"fmt"
 	"io"
 	"maps"
 	"math"
@@ -34,8 +33,11 @@ import (
 // call instead of next.
 //
 // Authentication must wrap this handler. A 2025 request body larger than
-// maxMessageBytes is rejected. Responses from next, including streams and
-// HTTP errors, reach the client.
+// maxMessageBytes is rejected. Responses from next of any size, including
+// streams and HTTP errors, pass on to the client as they arrive, and the bridge
+// keeps at most maxMessageBytes of one. So a discovery over maxMessageBytes
+// fails, as does a call whose structuredContent is over it, is not an object
+// and comes before its content. A tool loses an outputSchema over it.
 //
 // 2025 clients cannot receive server-initiated requests or subscriptions, and
 // next does not see the capabilities they declare.
@@ -70,9 +72,9 @@ func WithLegacyClients(next http.Handler, maxMessageBytes int64, tool func(r *ht
 		case "", "ping":
 			lifecycle.ServeHTTP(w, r)
 		case "initialize":
-			initializeLegacy(w, r, next, request)
+			initializeLegacy(w, r, next, lifecycle, maxMessageBytes, request)
 		default:
-			forwardLegacy(w, r, next, tool, request)
+			forwardLegacy(w, r, next, maxMessageBytes, tool, request)
 		}
 	})
 }
@@ -83,48 +85,55 @@ func legacyLifecycle(server *mcp.Server) http.Handler {
 	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 }
 
-func initializeLegacy(w http.ResponseWriter, r *http.Request, next http.Handler, request *jsonrpc.Request) {
+func initializeLegacy(w http.ResponseWriter, r *http.Request, next, lifecycle http.Handler, maxMessageBytes int64, request *jsonrpc.Request) {
 	params, _ := json.Marshal(&mcp.DiscoverParams{Meta: clientMeta()})
-	discovery := httptest.NewRecorder()
+	discovery := &recorder{httptest.NewRecorder(), maxMessageBytes}
 	next.ServeHTTP(discovery, currentRequest(r, &jsonrpc.Request{ID: request.ID, Method: proxy.MethodDiscover, Params: params}))
-	reply := recordedReply(discovery)
+	reply := recordedReply(discovery.ResponseRecorder)
 	switch {
-	case reply == nil && discovery.Code == http.StatusOK:
+	case discovery.left < 0 || reply == nil && discovery.Code == http.StatusOK:
 		WriteError(w, 502, request.ID, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "invalid server/discover reply"})
 		return
 	case reply == nil || reply.Error != nil:
-		copyResponse(w, discovery)
+		copyResponse(w, discovery.ResponseRecorder)
 		return
 	}
 	var discovered struct {
-		mcp.DiscoverResult
-		Meta struct {
-			ServerInfo *mcp.Implementation `json:"io.modelcontextprotocol/serverInfo"`
+		Capabilities struct {
+			translate.ServerCapabilities
+			Events json.RawMessage `json:"events"`
+		} `json:"capabilities"`
+		Instructions json.RawMessage `json:"instructions"`
+		Meta         struct {
+			ServerInfo json.RawMessage `json:"io.modelcontextprotocol/serverInfo"`
 		} `json:"_meta"`
 	}
-	var upstream struct {
-		Capabilities map[string]json.RawMessage `json:"capabilities"`
-	}
-	if json.Unmarshal(reply.Result, &discovered) != nil || json.Unmarshal(reply.Result, &upstream) != nil {
+	if json.Unmarshal(reply.Result, &discovered) != nil {
 		WriteError(w, 502, request.ID, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "invalid server/discover result"})
 		return
 	}
-	capabilities := translate.Capabilities(discovered.Capabilities)
-	if discovered.Capabilities != nil && discovered.Capabilities.Extensions[eventsExtension] != nil {
-		capabilities.AddExtension(eventsExtension, nil)
-	}
 	response := httptest.NewRecorder()
-	legacyLifecycle(mcp.NewServer(cmp.Or(discovered.Meta.ServerInfo, translate.Bridge), &mcp.ServerOptions{
-		SupportedProtocolVersions: legacyHTTPVersions,
-		Capabilities:              capabilities,
-		Instructions:              discovered.Instructions,
-	})).ServeHTTP(response, r)
-	if reply := recordedReply(response); reply != nil && reply.Error == nil && upstream.Capabilities["events"] != nil {
-		var fields, served map[string]json.RawMessage
+	lifecycle.ServeHTTP(response, r)
+	if reply := recordedReply(response); reply != nil && reply.Error == nil {
+		capabilities := struct {
+			*mcp.ServerCapabilities
+			Events json.RawMessage `json:"events,omitempty"`
+		}{ServerCapabilities: discovered.Capabilities.Kept()}
+		if discovered.Capabilities.Extensions[eventsExtension] != nil {
+			capabilities.AddExtension(eventsExtension, nil)
+		}
+		if discovered.Capabilities.Events != nil {
+			capabilities.Events = json.RawMessage(`{}`)
+		}
+		var fields map[string]json.RawMessage
 		_ = json.Unmarshal(reply.Result, &fields)
-		_ = json.Unmarshal(fields["capabilities"], &served)
-		served["events"] = json.RawMessage(`{}`)
-		fields["capabilities"], _ = json.Marshal(served)
+		fields["capabilities"], _ = json.Marshal(capabilities)
+		if discovered.Instructions != nil {
+			fields["instructions"] = discovered.Instructions
+		}
+		if discovered.Meta.ServerInfo != nil {
+			fields["serverInfo"] = discovered.Meta.ServerInfo
+		}
 		reply.Result, _ = json.Marshal(fields)
 		data, _ := jsonrpc.EncodeMessage(reply)
 		response.Body = bytes.NewBuffer(data)
@@ -132,9 +141,24 @@ func initializeLegacy(w http.ResponseWriter, r *http.Request, next http.Handler,
 	copyResponse(w, response)
 }
 
+// recorder keeps an answer of at most left bytes.
+type recorder struct {
+	*httptest.ResponseRecorder
+	left int64
+}
+
+func (r *recorder) Write(data []byte) (int, error) {
+	if r.left -= int64(len(data)); r.left < 0 {
+		return 0, translate.ErrTooLarge
+	}
+	return r.ResponseRecorder.Write(data)
+}
+
+func (r *recorder) WriteString(data string) (int, error) { return r.Write([]byte(data)) }
+
 const eventsExtension = "io.modelcontextprotocol/events"
 
-func forwardLegacy(w http.ResponseWriter, r *http.Request, next http.Handler, tool func(*http.Request, proxy.Request) (json.RawMessage, error), request *jsonrpc.Request) {
+func forwardLegacy(w http.ResponseWriter, r *http.Request, next http.Handler, maxMessageBytes int64, tool func(*http.Request, proxy.Request) (json.RawMessage, error), request *jsonrpc.Request) {
 	params := map[string]json.RawMessage{}
 	var meta map[string]json.RawMessage
 	if _ = json.Unmarshal(request.Params, &params); params == nil {
@@ -160,9 +184,9 @@ func forwardLegacy(w http.ResponseWriter, r *http.Request, next http.Handler, to
 	case err != nil:
 		writeHeaderError(w, request.ID, err)
 	case request.Method == proxy.MethodListTools || request.Method == proxy.MethodCallTool:
-		results := &legacyResults{ResponseWriter: w}
+		results := &legacyResults{ResponseWriter: w, limit: int(maxMessageBytes)}
+		defer results.close()
 		next.ServeHTTP(results, r)
-		results.close()
 	default:
 		next.ServeHTTP(w, r)
 	}
@@ -170,7 +194,8 @@ func forwardLegacy(w http.ResponseWriter, r *http.Request, next http.Handler, to
 
 type legacyResults struct {
 	http.ResponseWriter
-	body []byte
+	limit int
+	body  *translate.Writer
 }
 
 func (w *legacyResults) WriteHeader(status int) {
@@ -179,22 +204,11 @@ func (w *legacyResults) WriteHeader(status int) {
 }
 
 func (w *legacyResults) Write(data []byte) (int, error) {
-	w.Header().Del("Content-Length")
-	w.body = append(w.body, data...)
-	if !stream(w.Header()) || bytes.IndexByte(data, '\n') < 0 {
-		return len(data), nil
+	if w.body == nil {
+		w.Header().Del("Content-Length")
+		w.body = translate.ForLegacyClient(w.ResponseWriter, stream(w.Header()), w.limit)
 	}
-	var events, event []byte
-	for line := range bytes.Lines(w.body) {
-		event = append(event, line...)
-		if string(bytes.TrimLeft(line, "\r")) == "\n" {
-			events = append(events, w.legacy(event)...)
-			event = nil
-		}
-	}
-	w.body = event
-	_, err := w.ResponseWriter.Write(events)
-	return len(data), err
+	return w.body.Write(data)
 }
 
 func (w *legacyResults) Flush() {
@@ -204,28 +218,15 @@ func (w *legacyResults) Flush() {
 
 func (w *legacyResults) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-func (w *legacyResults) close() { _, _ = w.ResponseWriter.Write(w.legacy(w.body)) }
+func (w *legacyResults) close() {
+	if w.body != nil {
+		_ = w.body.Close()
+	}
+}
 
 func stream(header http.Header) bool {
 	media, _, _ := mime.ParseMediaType(header.Get("Content-Type"))
 	return media == "text/event-stream"
-}
-
-func (w *legacyResults) legacy(message []byte) []byte {
-	reply := decodeReply(w.Header(), message)
-	if reply == nil {
-		return message
-	}
-	result := translate.StructuredOutput(reply.Result)
-	if bytes.Equal(result, reply.Result) {
-		return message
-	}
-	reply.Result = result
-	data, _ := jsonrpc.EncodeMessage(reply)
-	if stream(w.Header()) {
-		return fmt.Appendf(nil, "data: %s\n\n", data)
-	}
-	return data
 }
 
 func copyResponse(w http.ResponseWriter, response *httptest.ResponseRecorder) {

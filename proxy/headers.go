@@ -35,6 +35,7 @@ const (
 // [x-mcp-header]: https://modelcontextprotocol.io/specification/2026-07-28/server/tools#x-mcp-header
 const paramPrefix = "Mcp-Param-"
 
+// headerProperty is the schema of an argument, with only the properties that have a header or a property that does.
 type headerProperty struct {
 	Header     string                    `json:"x-mcp-header"`
 	Properties map[string]headerProperty `json:"properties"`
@@ -45,7 +46,11 @@ func (p *headerProperty) UnmarshalJSON(schema []byte) error {
 		return nil
 	}
 	type object headerProperty
-	return json.Unmarshal(schema, (*object)(p))
+	err := json.Unmarshal(schema, (*object)(p))
+	maps.DeleteFunc(p.Properties, func(_ string, property headerProperty) bool {
+		return property.Header == "" && len(property.Properties) == 0
+	})
+	return err
 }
 
 // headerArgument is a request argument and the MCP HTTP header that carries it.
@@ -69,22 +74,33 @@ func schemaArguments(inputSchema, rawArguments json.RawMessage) ([]headerArgumen
 	if err := json.Unmarshal(inputSchema, &schema); err != nil {
 		return nil, err
 	}
-	var arguments map[string]any
-	_ = json.Unmarshal(rawArguments, &arguments)
 	var headers []headerArgument
-	var collect func(map[string]headerProperty, map[string]any)
-	collect = func(properties map[string]headerProperty, arguments map[string]any) {
+	var collect func(map[string]headerProperty, json.RawMessage)
+	collect = func(properties map[string]headerProperty, rawArguments json.RawMessage) {
+		if len(properties) == 0 {
+			return
+		}
+		var arguments map[string]json.RawMessage
+		_ = json.Unmarshal(rawArguments, &arguments)
 		for name, property := range properties {
-			value := arguments[name]
+			raw := arguments[name]
 			if property.Header != "" {
-				headers = append(headers, headerArgument{paramPrefix + property.Header, value})
+				headers = append(headers, headerArgument{paramPrefix + property.Header, primitive(raw)})
 			}
-			nested, _ := value.(map[string]any)
-			collect(property.Properties, nested)
+			collect(property.Properties, raw)
 		}
 	}
-	collect(schema.Properties, arguments)
+	collect(schema.Properties, rawArguments)
 	return headers, nil
+}
+
+// primitive decodes a string, number, boolean or null, and returns any other value as it is.
+func primitive(raw json.RawMessage) (value any) {
+	if len(raw) > 0 && (raw[0] == '{' || raw[0] == '[') {
+		return raw
+	}
+	_ = json.Unmarshal(raw, &value)
+	return value
 }
 
 // ListTools lists all of a server's tools, as [Pages] lists tools/list with

@@ -223,7 +223,7 @@ import (
 
 func connect(ctx context.Context, token string) error {
     client := oauth2.NewClient(ctx, oauth2.StaticTokenSource(&oauth2.Token{AccessToken: token}))
-    client.Transport = proxy.NewRemoteTransport(client.Transport)
+    client.Transport = proxy.NewRemoteTransport(client.Transport, proxy.MaxMessageBytes)
     return mcpbridge.Run(ctx,
         &mcp.StreamableClientTransport{Endpoint: "https://example.com/mcp", HTTPClient: client},
         &mcp.StdioTransport{},

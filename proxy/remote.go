@@ -1,19 +1,20 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
-	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"mime"
 	"net/http"
 	"slices"
 	"strings"
-	"sync/atomic"
+	"time"
 
-	"github.com/holon-sh/mcp-bridge/internal/remote"
 	"github.com/holon-sh/mcp-bridge/internal/translate"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -24,11 +25,19 @@ import (
 // server's result gets the fields of a current result, and a tools/list,
 // tools/call or server/discover request whose answer identifies a legacy
 // server is retried in a legacy session.
-func NewRemoteTransport(base http.RoundTripper) http.RoundTripper {
-	return legacyFallback{base: cmp.Or(base, http.DefaultTransport)}
+//
+// Answers of any size pass on as they arrive, and the transport keeps at most
+// maxMessageBytes of one: the start of an answer that can identify a legacy
+// server, and what a legacy server answers to initialize, which fails if it is
+// larger.
+func NewRemoteTransport(base http.RoundTripper, maxMessageBytes int64) http.RoundTripper {
+	return legacyFallback{base: cmp.Or(base, http.DefaultTransport), maxMessageBytes: maxMessageBytes}
 }
 
-type legacyFallback struct{ base http.RoundTripper }
+type legacyFallback struct {
+	base            http.RoundTripper
+	maxMessageBytes int64
+}
 
 func (t legacyFallback) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r.Body == nil {
@@ -65,147 +74,239 @@ func (t legacyFallback) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	originalBody := response.Body
 	var read bytes.Buffer
-	answer := io.TeeReader(io.LimitReader(originalBody, mcp.DefaultMaxLineLength+1), &read)
-	var reply *jsonrpc.Response
-	if stream {
-		reply = remote.Reply(answer, mcp.DefaultMaxLineLength+1)
-	} else if body, err := io.ReadAll(answer); err != nil {
+	code, err := translate.ErrorCode(io.TeeReader(io.LimitReader(originalBody, t.maxMessageBytes+1), &read), media == "text/event-stream", int(t.maxMessageBytes))
+	if err != nil {
 		_ = originalBody.Close()
 		return nil, err
-	} else {
-		message, _ := jsonrpc.DecodeMessage(body)
-		reply, _ = message.(*jsonrpc.Response)
 	}
-	response.Body = struct {
-		io.Reader
-		io.Closer
-	}{io.MultiReader(bytes.NewReader(read.Bytes()), originalBody), originalBody}
-	if slices.Contains([]string{MethodDiscover, MethodListTools, MethodCallTool}, method) && legacyAnswer(method, response.StatusCode, reply) {
+	if slices.Contains([]string{MethodDiscover, MethodListTools, MethodCallTool}, method) && legacyAnswer(method, response.StatusCode, code) {
 		message, _ := jsonrpc.DecodeMessage(sent)
 		if request, ok := message.(*jsonrpc.Request); ok {
 			_ = originalBody.Close()
 			return t.legacy(r, request)
 		}
 	}
-	if reply == nil || stream {
-		return response, nil
-	}
-	if result := translate.Result(reply.Result); !bytes.Equal(result, reply.Result) {
-		reply.Result = result
-		body, _ := jsonrpc.EncodeMessage(reply)
-		_ = originalBody.Close()
-		response.Body, response.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
+	response.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(&read, originalBody), originalBody}
+	if response.StatusCode == http.StatusOK && !stream {
+		response.Body, response.ContentLength = translate.ForCurrentClient(response.Body, int(t.maxMessageBytes)), -1
 		response.Header.Del("Content-Length")
 	}
 	return response, nil
 }
 
 // legacyAnswer reports whether a server's answer to a current request of
-// method, with status and reply, identifies a legacy server under [MCP backward
-// compatibility]: a 400 without an error a current server answers with 400, an
-// [UnsupportedProtocolVersionError], whose versions are legacy ones to the
-// bridge, or an unknown [server/discover], which every current server
-// implements.
+// method, with status and an error's code or 0, identifies a legacy server
+// under [MCP backward compatibility]: a 400 without an error a current server
+// answers with 400, an [UnsupportedProtocolVersionError], whose versions are
+// legacy ones to the bridge, or an unknown [server/discover], which every
+// current server implements.
 //
 // [MCP backward compatibility]: https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http#backward-compatibility
 // [UnsupportedProtocolVersionError]: https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning#protocol-version-negotiation
 // [server/discover]: https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning#protocol-version-negotiation
-func legacyAnswer(method string, status int, reply *jsonrpc.Response) bool {
-	var code int64
-	if wire := (*jsonrpc.Error)(nil); reply != nil && errors.As(reply.Error, &wire) {
-		code = wire.Code
-	}
+func legacyAnswer(method string, status int, code int64) bool {
 	return status == http.StatusBadRequest && ErrorStatus(code) != http.StatusBadRequest ||
 		code == mcp.CodeUnsupportedProtocolVersion || method == MethodDiscover && code == jsonrpc.CodeMethodNotFound
 }
 
+// legacy sends request to a legacy server in a session of its own, which ends
+// when the response's body is closed. It relays the result without decoding it.
 func (t legacyFallback) legacy(r *http.Request, request *jsonrpc.Request) (*http.Response, error) {
-	params := map[string]json.RawMessage{"arguments": json.RawMessage(`{}`)}
-	_ = json.Unmarshal(request.Params, &params)
-	var meta map[string]json.RawMessage
-	_ = json.Unmarshal(params["_meta"], &meta)
-	var info mcp.Implementation
-	_ = json.Unmarshal(meta[mcp.MetaKeyClientInfo], &info)
-	for _, key := range []string{mcp.MetaKeyProtocolVersion, mcp.MetaKeyClientInfo, mcp.MetaKeyClientCapabilities, "progressToken"} {
-		delete(meta, key)
+	var params struct {
+		Meta      map[string]json.RawMessage `json:"_meta,omitempty"`
+		Name      json.RawMessage            `json:"name,omitempty"`
+		Arguments json.RawMessage            `json:"arguments,omitempty"`
+		Cursor    json.RawMessage            `json:"cursor,omitempty"`
 	}
-	params["_meta"], _ = json.Marshal(meta)
-	raw, _ := json.Marshal(params)
-	versions := mcp.SupportedProtocolVersions()
-	version := versions[slices.IndexFunc(versions, IsLegacyVersion)]
-	client := mcp.NewClient(&info, &mcp.ClientOptions{
-		Capabilities: &mcp.ClientCapabilities{}, MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true},
-	})
-	headers := r.Header.Clone()
-	maps.DeleteFunc(headers, func(key string, _ []string) bool {
+	if request.Method == MethodCallTool {
+		params.Arguments = json.RawMessage(`{}`)
+	}
+	_ = json.Unmarshal(request.Params, &params)
+	info := params.Meta[mcp.MetaKeyClientInfo]
+	if info == nil {
+		info, _ = json.Marshal(translate.Bridge)
+	}
+	for _, key := range []string{mcp.MetaKeyProtocolVersion, mcp.MetaKeyClientInfo, mcp.MetaKeyClientCapabilities, "progressToken"} {
+		delete(params.Meta, key)
+	}
+	request.Params, _ = json.Marshal(params)
+	s := &legacySession{legacyFallback: t, request: r, headers: r.Header.Clone()}
+	maps.DeleteFunc(s.headers, func(key string, _ []string) bool {
 		lower := strings.ToLower(key)
-		return strings.HasPrefix(lower, "mcp-") || slices.Contains([]string{"last-event-id", "content-length", "accept", "content-type"}, lower)
+		return strings.HasPrefix(lower, "mcp-") || slices.Contains([]string{"last-event-id", "content-length"}, lower)
 	})
-	var failure atomic.Pointer[http.Response]
-	session, err := client.Connect(r.Context(), remote.Streamable(mcp.StreamableClientTransport{
-		Endpoint: r.URL.String(),
-		HTTPClient: &http.Client{
-			Transport:     t.base,
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
-	}, mcp.DefaultMaxLineLength, func(base http.RoundTripper, next *http.Request) (*http.Response, error) {
-		maps.Copy(next.Header, headers)
-		response, err := base.RoundTrip(next)
-		if err != nil || next.Method != http.MethodPost || response.StatusCode < 400 || r.Context().Err() != nil {
-			return response, err
-		}
-		response.Header.Del("Set-Cookie")
-		response.Header.Del("Mcp-Session-Id")
-		response.Request = r
-		failure.Store(response)
-		return nil, errors.New(response.Status)
-	}), &mcp.ClientSessionOptions{ProtocolVersion: version})
+	s.headers.Set("Content-Type", "application/json")
+	s.headers.Set("Accept", "application/json, text/event-stream")
+	versions := mcp.SupportedProtocolVersions()
+	hello, _ := json.Marshal(map[string]any{
+		"protocolVersion": versions[slices.IndexFunc(versions, IsLegacyVersion)], "capabilities": struct{}{}, "clientInfo": info,
+	})
+	id, _ := jsonrpc.MakeID("initialize")
+	response, err := s.ask(&jsonrpc.Request{ID: id, Method: "initialize", Params: hello})
+	if err == nil && response.StatusCode == http.StatusOK {
+		response, err = s.initialized(response, request)
+	}
+	if err != nil || response.StatusCode != http.StatusOK {
+		s.end()
+		return response, err
+	}
+	response.Body = sessionBody{response.Body, s}
+	return response, nil
+}
+
+// legacySession is a session with a legacy server for one request.
+type legacySession struct {
+	legacyFallback
+	request *http.Request
+	headers http.Header
+}
+
+const headerSession = "Mcp-Session-Id"
+
+type sessionBody struct {
+	io.ReadCloser
+	session *legacySession
+}
+
+func (b sessionBody) Close() error {
+	defer b.session.end()
+	return b.ReadCloser.Close()
+}
+
+func (s *legacySession) send(ctx context.Context, method string, message jsonrpc.Message) (*http.Response, error) {
+	var data []byte
+	if message != nil {
+		data, _ = jsonrpc.EncodeMessage(message)
+	}
+	r, err := http.NewRequestWithContext(ctx, method, s.request.URL.String(), bytes.NewReader(data))
 	if err != nil {
-		if response := failure.Load(); response != nil {
-			return response, nil
-		}
 		return nil, err
 	}
-	defer session.Close()
-	initialized := session.InitializeResult()
-	var result any
-	switch request.Method {
-	case MethodDiscover:
-		result = &mcp.DiscoverResult{
-			SupportedVersions: []string{CurrentVersion},
-			Capabilities:      &mcp.ServerCapabilities{Tools: translate.Capabilities(initialized.Capabilities).Tools},
-			Instructions:      initialized.Instructions,
-			Meta:              mcp.Meta{mcp.MetaKeyServerInfo: initialized.ServerInfo},
-		}
-	case MethodListTools:
-		var p mcp.ListToolsParams
-		if err = json.Unmarshal(raw, &p); err == nil {
-			result, err = session.ListTools(r.Context(), &p)
-		}
-	default:
-		var p mcp.CallToolParams
-		if err = json.Unmarshal(raw, &p); err == nil {
-			p.Arguments = params["arguments"]
-			result, err = session.CallTool(r.Context(), &p)
-		}
+	r.Header = s.headers.Clone()
+	return s.base.RoundTrip(r)
+}
+
+// tell sends a message that has no response, even after the request's context
+// ended.
+func (s *legacySession) tell(method string, message jsonrpc.Message) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.request.Context()), 5*time.Second)
+	defer cancel()
+	if answer, err := s.send(ctx, method, message); err == nil {
+		_ = answer.Body.Close()
 	}
-	reply := &jsonrpc.Response{ID: request.ID}
-	if err != nil {
-		if response := failure.Load(); response != nil {
-			return response, nil
-		}
-		var wire *jsonrpc.Error
-		if !errors.As(err, &wire) {
-			return nil, err
-		}
-		reply.Error = wire
-	} else {
-		data, _ := json.Marshal(result)
-		reply.Result = translate.Result(data)
+}
+
+func (s *legacySession) end() {
+	if s.headers.Get(headerSession) != "" {
+		s.tell(http.MethodDelete, nil)
 	}
-	body, _ := jsonrpc.EncodeMessage(reply)
+}
+
+func (s *legacySession) refused(answer *http.Response) *http.Response {
+	answer.Header.Del("Set-Cookie")
+	answer.Header.Del(headerSession)
+	answer.Request = s.request
+	return answer
+}
+
+func (s *legacySession) respond(body io.ReadCloser) *http.Response {
 	return &http.Response{
 		StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}, "Cache-Control": {"no-store"}},
-		Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body)), Request: r,
-	}, nil
+		Body: body, ContentLength: -1, Request: s.request,
+	}
+}
+
+// ask sends request and returns the server's response once it begins, or the
+// server's refusal with an HTTP status.
+func (s *legacySession) ask(request *jsonrpc.Request) (*http.Response, error) {
+	ctx := s.request.Context()
+	answer, err := s.send(ctx, http.MethodPost, request)
+	if err != nil {
+		return nil, err
+	}
+	if answer.StatusCode >= 400 {
+		return s.refused(answer), nil
+	}
+	if id := answer.Header.Get(headerSession); id != "" {
+		s.headers.Set(headerSession, id)
+	}
+	id, _ := json.Marshal(request.ID.Raw())
+	media, _, _ := mime.ParseMediaType(answer.Header.Get("Content-Type"))
+	body := translate.FromLegacyServer(answer.Body, media == "text/event-stream", int(s.maxMessageBytes), id, func(raw json.RawMessage, method string) {
+		// A server can only ping a client that declares no capabilities.
+		reply := &jsonrpc.Response{Result: json.RawMessage(`{}`)}
+		if method != "ping" {
+			reply = &jsonrpc.Response{Error: &jsonrpc.Error{Code: jsonrpc.CodeMethodNotFound, Message: "unsupported method: " + method}}
+		}
+		var id any
+		_ = json.Unmarshal(raw, &id)
+		reply.ID, _ = jsonrpc.MakeID(id)
+		s.tell(http.MethodPost, reply)
+	})
+	response := bufio.NewReader(body)
+	if _, err := response.Peek(1); err != nil {
+		_ = body.Close()
+		if ctx.Err() == nil {
+			return nil, fmt.Errorf("legacy MCP server did not answer %s: HTTP %d: %w", request.Method, answer.StatusCode, err)
+		}
+		params, _ := json.Marshal(&mcp.CancelledParams{RequestID: request.ID.Raw()})
+		s.tell(http.MethodPost, &jsonrpc.Request{Method: "notifications/cancelled", Params: params})
+		return nil, ctx.Err()
+	}
+	return s.respond(struct {
+		io.Reader
+		io.Closer
+	}{response, body}), nil
+}
+
+// initialized completes the handshake with the server's response to initialize,
+// and then returns what the server answers request.
+func (s *legacySession) initialized(response *http.Response, request *jsonrpc.Request) (*http.Response, error) {
+	data, err := io.ReadAll(io.LimitReader(response.Body, s.maxMessageBytes+1))
+	_ = response.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	var reply struct {
+		Error  *jsonrpc.Error `json:"error"`
+		Result struct {
+			ProtocolVersion string                       `json:"protocolVersion"`
+			Capabilities    translate.ServerCapabilities `json:"capabilities"`
+			ServerInfo      json.RawMessage              `json:"serverInfo"`
+			Instructions    string                       `json:"instructions"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(data, &reply); err != nil {
+		return nil, fmt.Errorf("read the legacy MCP server's initialize response: %w", err)
+	}
+	if reply.Error != nil {
+		return nil, reply.Error
+	}
+	server := reply.Result
+	if !IsLegacyVersion(server.ProtocolVersion) {
+		return nil, UnsupportedVersion(server.ProtocolVersion, mcp.SupportedProtocolVersions())
+	}
+	s.headers.Set(HeaderProtocolVersion, server.ProtocolVersion)
+	answer, err := s.send(s.request.Context(), http.MethodPost, &jsonrpc.Request{Method: "notifications/initialized"})
+	if err != nil {
+		return nil, err
+	}
+	if answer.StatusCode >= 400 {
+		return s.refused(answer), nil
+	}
+	_ = answer.Body.Close()
+	if request.Method != MethodDiscover {
+		return s.ask(request)
+	}
+	result, _ := json.Marshal(&mcp.DiscoverResult{
+		SupportedVersions: []string{CurrentVersion},
+		Capabilities:      &mcp.ServerCapabilities{Tools: server.Capabilities.Kept().Tools},
+		Instructions:      server.Instructions,
+		Meta:              mcp.Meta{mcp.MetaKeyServerInfo: server.ServerInfo},
+	})
+	body, _ := jsonrpc.EncodeMessage(&jsonrpc.Response{ID: request.ID, Result: translate.Result(result)})
+	return s.respond(io.NopCloser(bytes.NewReader(body))), nil
 }

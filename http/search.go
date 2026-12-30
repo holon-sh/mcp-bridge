@@ -26,14 +26,16 @@ import (
 //
 // It reads next's tools with each request's headers and _meta, and keeps them
 // for as long as every page of next's tools/list is public and has a ttlMs.
-// A request body larger than maxMessageBytes is rejected. Wrap the result with
-// [WithLegacyClients] to serve 2025 clients too.
+// A request body, or a page of next's tools, larger than maxMessageBytes is
+// rejected. Wrap the result with [WithLegacyClients] to serve 2025 clients too.
 func WithSearch(next http.Handler, maxMessageBytes int64) http.Handler {
-	s := &search{next: next}
+	s := &search{next: next, maxMessageBytes: maxMessageBytes}
 	own := mcp.NewStreamableHTTPHandler(s.server, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, MaxRequestBodyBytes: maxMessageBytes})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch method, name, _ := proxy.ParseHeaders(r.Header, proxy.CurrentVersion); {
-		case method == proxy.MethodListTools, method == proxy.MethodCallTool && slices.Contains([]string{searchTool.Name, describeTool.Name, callTool.Name}, name):
+		case method == proxy.MethodCallTool && name == callTool.Name:
+			s.call(w, r)
+		case method == proxy.MethodListTools, method == proxy.MethodCallTool && slices.Contains([]string{searchTool.Name, describeTool.Name}, name):
 			own.ServeHTTP(w, r)
 		default:
 			next.ServeHTTP(w, r)
@@ -67,8 +69,9 @@ var (
 )
 
 type search struct {
-	next   http.Handler
-	cached atomic.Pointer[catalog]
+	next            http.Handler
+	maxMessageBytes int64
+	cached          atomic.Pointer[catalog]
 }
 
 type catalog struct {
@@ -126,15 +129,42 @@ func (s *search) server(r *http.Request) *mcp.Server {
 		}
 		return nil, map[string]any{"tools": definitions}, nil
 	})
-	mcp.AddTool(server, &callTool, func(ctx context.Context, request *mcp.CallToolRequest, input callInput) (*mcp.CallToolResult, any, error) {
-		result, err := s.call(r, request, input)
-		return result, nil, err
-	})
+	server.AddTool(&callTool, nil)
 	return server
 }
 
-func (s *search) call(r *http.Request, request *mcp.CallToolRequest, input callInput) (*mcp.CallToolResult, error) {
-	tools, err := s.list(r, request.Params.Meta)
+// call sends next the call that a call of [callTool] is for, and next answers it.
+func (s *search) call(w http.ResponseWriter, r *http.Request) {
+	message := ReadMessage(w, r, s.maxMessageBytes)
+	if message == nil {
+		return
+	}
+	request, issue := proxy.ParseRequest(r.Header, message, proxy.CurrentVersion)
+	if issue != nil {
+		WriteError(w, 400, cmp.Or(request.Message, &jsonrpc.Request{}).ID, issue)
+		return
+	}
+	call, err := s.named(r, request)
+	if err == nil {
+		s.next.ServeHTTP(w, call)
+		return
+	}
+	reply := &jsonrpc.Response{ID: request.Message.ID}
+	if wire, ok := errors.AsType[*jsonrpc.Error](err); ok {
+		reply.Error = wire
+	} else {
+		result, _ := json.Marshal(&mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}}, IsError: true})
+		reply.Result = translate.Result(result)
+	}
+	data, _ := jsonrpc.EncodeMessage(reply)
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(data)
+}
+
+func (s *search) named(r *http.Request, request proxy.Request) (*http.Request, error) {
+	var input callInput
+	_ = json.Unmarshal(request.Params["arguments"], &input)
+	tools, err := s.list(r, request.Meta)
 	if err != nil {
 		return nil, err
 	}
@@ -142,27 +172,20 @@ func (s *search) call(r *http.Request, request *mcp.CallToolRequest, input callI
 	if err != nil {
 		return nil, err
 	}
-	params := *request.Params
-	params.Name, params.Arguments = tool.Name, input.Arguments
-	encoded, _ := json.Marshal(params)
-	call := &jsonrpc.Request{ID: id, Method: proxy.MethodCallTool, Params: encoded}
-	forwarded := currentRequest(r, call)
-	if err := proxy.SetToolHeaders(forwarded.Header, call, tool.InputSchema); err != nil {
-		return nil, err
-	}
-	reply, err := s.send(forwarded)
-	if err != nil {
-		return nil, err
-	}
-	result := &mcp.CallToolResult{}
-	return result, json.Unmarshal(reply, result)
+	request.Params["name"], _ = json.Marshal(tool.Name)
+	request.Params["arguments"], _ = json.Marshal(input.Arguments)
+	request.Message.Params, _ = json.Marshal(request.Params)
+	call := currentRequest(r, request.Message)
+	return call, proxy.SetToolHeaders(call.Header, request.Message, tool.InputSchema)
 }
 
 func (s *search) send(request *http.Request) (json.RawMessage, error) {
-	response := httptest.NewRecorder()
+	response := &recorder{httptest.NewRecorder(), s.maxMessageBytes}
 	s.next.ServeHTTP(response, request)
-	reply := recordedReply(response)
+	reply := recordedReply(response.ResponseRecorder)
 	switch {
+	case response.left < 0:
+		return nil, translate.ErrTooLarge
 	case reply == nil:
 		return nil, errors.New(request.Header.Get(proxy.HeaderMethod) + " answered HTTP " + http.StatusText(response.Code))
 	case reply.Error != nil:
