@@ -50,6 +50,10 @@ func FromLegacyServer(body io.ReadCloser, events bool, limit int, id json.RawMes
 		var method string
 		message := object{copier: c}
 		for key := range message.members {
+			if c.skip() == 'n' {
+				c.divert(io.Discard, c.value)
+				continue
+			}
 			switch key {
 			case `"result"`, `"error"`:
 				c.write(slices.Concat([]byte(`{"jsonrpc":"2.0","id":`), id, []byte(","+key+":")))
@@ -59,7 +63,7 @@ func FromLegacyServer(body io.ReadCloser, events bool, limit int, id json.RawMes
 					c.value()
 				}
 				c.write([]byte("}"))
-				c.fail(io.EOF)
+				c.fail(errFound)
 			case `"id"`:
 				asked = c.keep(c.value)
 			case `"method"`:

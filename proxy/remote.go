@@ -223,9 +223,19 @@ func (s *legacySession) respond(body io.ReadCloser) *http.Response {
 // server's refusal with an HTTP status.
 func (s *legacySession) ask(request *jsonrpc.Request) (*http.Response, error) {
 	ctx := s.request.Context()
+	failed := func(err error) (*http.Response, error) {
+		if ctx.Err() == nil {
+			return nil, fmt.Errorf("%s in a legacy MCP session: %w", request.Method, err)
+		}
+		if request.Method != "initialize" {
+			params, _ := json.Marshal(&mcp.CancelledParams{RequestID: request.ID.Raw()})
+			s.tell(http.MethodPost, &jsonrpc.Request{Method: "notifications/cancelled", Params: params})
+		}
+		return nil, ctx.Err()
+	}
 	answer, err := s.send(ctx, http.MethodPost, request)
 	if err != nil {
-		return nil, err
+		return failed(err)
 	}
 	if answer.StatusCode >= 400 {
 		return s.refused(answer), nil
@@ -249,12 +259,7 @@ func (s *legacySession) ask(request *jsonrpc.Request) (*http.Response, error) {
 	response := bufio.NewReader(body)
 	if _, err := response.Peek(1); err != nil {
 		_ = body.Close()
-		if ctx.Err() == nil {
-			return nil, fmt.Errorf("legacy MCP server did not answer %s: HTTP %d: %w", request.Method, answer.StatusCode, err)
-		}
-		params, _ := json.Marshal(&mcp.CancelledParams{RequestID: request.ID.Raw()})
-		s.tell(http.MethodPost, &jsonrpc.Request{Method: "notifications/cancelled", Params: params})
-		return nil, ctx.Err()
+		return failed(fmt.Errorf("no response with HTTP %d: %w", answer.StatusCode, err))
 	}
 	return s.respond(struct {
 		io.Reader

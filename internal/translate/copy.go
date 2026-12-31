@@ -31,6 +31,7 @@ type copier struct {
 	only   bool // what surrounds the messages is left out
 	limit  int
 	err    error
+	cut    bool // in ended inside a message
 }
 
 func (c *copier) fail(err error) { c.err = cmp.Or(c.err, err) }
@@ -44,24 +45,55 @@ func (c *copier) window(n int) []byte {
 	return text
 }
 
-// peek returns the next byte of the message, or 0. The data of an event can have several lines.
+func (c *copier) first() byte {
+	if next := c.window(1); c.err == nil {
+		return next[0]
+	}
+	return 0
+}
+
+// peek returns the next byte of the message, or 0. The data of an event can have several lines, with other fields
+// between them.
 func (c *copier) peek() byte {
 	for {
-		next := c.window(1)
-		if c.err != nil {
-			return 0
-		}
-		b, n := next[0], 1
+		b := c.first()
 		if !c.events || b != '\n' && b != '\r' {
 			return b
 		}
-		for b == '\n' && n < len("\ndata:") {
-			if n++; string(c.window(n)) != "\ndata:"[:n] {
-				c.fail(errSyntax)
-				return 0
-			}
+		if c.drop(1); b == '\r' {
+			continue
 		}
-		c.drop(n)
+		if b := c.first(); b == '\n' || b == '\r' {
+			c.fail(errSyntax)
+			return 0
+		}
+		if c.field() {
+			c.drop(len("data:"))
+			continue
+		}
+		c.divert(io.Discard, c.line)
+		_ = c.in.UnreadByte()
+	}
+}
+
+// field reports whether the next line is a data field, and reads no more of it than it has to.
+func (c *copier) field() bool {
+	for n := 1; n <= len("data:"); n++ {
+		if string(c.window(n)) != "data:"[:n] {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *copier) line() {
+	for {
+		text, err := c.in.ReadSlice('\n')
+		c.write(text)
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			c.fail(err)
+			return
+		}
 	}
 }
 
@@ -207,6 +239,12 @@ func (o *object) members(yield func(string) bool) {
 			return
 		}
 		key := string(o.keep(o.text))
+		if strings.Contains(key, `\`) {
+			var name string
+			_ = json.Unmarshal([]byte(key), &name)
+			plain, _ := json.Marshal(name)
+			key = string(plain)
+		}
 		if o.skip() != ':' {
 			o.fail(errSyntax)
 			return
@@ -251,15 +289,17 @@ func (c *copier) message(result func(*copier)) {
 func (c *copier) run(message func(*copier)) error {
 	out := c.out
 	begin := func() {
-		for strings.IndexByte(space, c.peek()) >= 0 {
+		for b := c.first(); b == ' ' || b == '\t' || !c.events && (b == '\n' || b == '\r'); b = c.first() {
 			c.copy(1)
 		}
-		if c.peek() == '{' {
-			c.divert(out, func() { message(c) })
+		if c.first() != '{' {
+			return
 		}
+		c.divert(out, func() { message(c) })
 		if errors.Is(c.err, errSyntax) {
 			c.err = nil
 		}
+		c.cut = errors.Is(c.err, io.EOF)
 	}
 	if c.only {
 		c.out = io.Discard
@@ -269,17 +309,13 @@ func (c *copier) run(message func(*copier)) error {
 		c.until("")
 	}
 	for c.err == nil {
-		if field, _ := c.in.Peek(len("data:")); string(field) == "data:" {
+		if c.field() {
 			c.copy(len("data:"))
 			begin()
 		}
-		line, err := c.in.ReadSlice('\n')
-		c.write(line)
-		if !errors.Is(err, bufio.ErrBufferFull) {
-			c.fail(err)
-		}
+		c.line()
 	}
-	if errors.Is(c.err, io.EOF) {
+	if errors.Is(c.err, io.EOF) || errors.Is(c.err, errFound) {
 		return nil
 	}
 	return c.err
@@ -309,8 +345,11 @@ func newWriter(out io.Writer, c *copier, message func(*copier)) *Writer {
 			w.input = w.input[n:]
 			return n, nil
 		}))
-		err := c.run(message)
-		yield(cmp.Or(err, buffered.Flush(), io.EOF))
+		err := cmp.Or(c.run(message), buffered.Flush(), io.EOF)
+		if c.cut && errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		yield(err)
 	})
 	return w
 }
@@ -319,6 +358,7 @@ func (w *Writer) Write(p []byte) (int, error) {
 	if w.input = p; w.err == nil {
 		w.err, _ = w.next()
 	}
+	w.input = nil
 	return len(p), w.err
 }
 
@@ -354,7 +394,7 @@ func (r *reader) Read(p []byte) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for len(p) != 0 && r.copied.Len() == 0 && r.err == nil {
-		n, err := r.ReadCloser.Read(p)
+		n, err := r.ReadCloser.Read(p[:min(len(p), 32<<10)])
 		if _, r.err = r.writer.Write(p[:n]); err != nil {
 			r.err = cmp.Or(r.writer.Close(), err)
 		}
@@ -390,15 +430,12 @@ func ErrorCode(answer io.Reader, events bool, limit int) (code int64, err error)
 					}
 				}
 				c.fail(errFound)
-			case key == `"result"`:
+			case key == `"result"` && c.skip() != 'n':
 				c.fail(errFound)
 			default:
 				c.value()
 			}
 		}
 	})
-	if errors.Is(err, errFound) {
-		err = nil
-	}
 	return code, err
 }

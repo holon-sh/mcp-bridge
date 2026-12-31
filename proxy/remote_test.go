@@ -284,7 +284,7 @@ func TestLegacyServerAnswers(t *testing.T) {
 				if pong := <-ponged; pong.ID.Raw() != "ping-1" || string(pong.Result) != "{}" {
 					t.Errorf("ping answered with %+v", pong)
 				}
-				io.WriteString(w, "event: message\ndata: {\"result\":"+result+",\ndata: \"jsonrpc\":\"2.0\",\"id\":1}\n\n")
+				io.WriteString(w, "event: message\ndata: {\"error\":null,\"result\":"+result+",\ndata: \"jsonrpc\":\"2.0\",\"id\":1}\n\n")
 			})
 			transport, endpoint := legacyTestTransport(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Mcp-Protocol-Version") != proxy.CurrentVersion {
@@ -327,10 +327,10 @@ func TestLegacyServerAnswers(t *testing.T) {
 
 func TestLegacyCancellationDoesNotReplayTool(t *testing.T) {
 	cancelled := make(chan struct{})
-	var executions atomic.Int32
+	var executions, told atomic.Int32
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	transport, endpoint := legacyTestTransport(t, legacyTestProvider(func(_ http.ResponseWriter, r *http.Request, _ *jsonrpc.Request) {
+	provider := legacyTestProvider(func(_ http.ResponseWriter, r *http.Request, _ *jsonrpc.Request) {
 		if executions.Add(1) != 1 {
 			t.Error("cancelled tool was replayed")
 			return
@@ -338,13 +338,19 @@ func TestLegacyCancellationDoesNotReplayTool(t *testing.T) {
 		cancel()
 		<-r.Context().Done()
 		close(cancelled)
-	}))
+	})
+	transport, endpoint := legacyTestTransport(t, func(w http.ResponseWriter, r *http.Request) {
+		if request, ok := mcphttp.ReadMessage(w, r, mcp.DefaultMaxLineLength).(*jsonrpc.Request); ok && request.Method == "notifications/cancelled" && string(request.Params) == `{"requestId":1}` {
+			told.Add(1)
+		}
+		provider.ServeHTTP(w, r)
+	})
 	response, err := transport.RoundTrip(legacyRequest(t, endpoint, "tools/call", "alice").WithContext(ctx))
 	if response != nil {
 		response.Body.Close()
 	}
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected cancellation, got %v", err)
+	if !errors.Is(err, context.Canceled) || told.Load() != 1 {
+		t.Fatalf("expected cancellation, got %v, told the server %d times", err, told.Load())
 	}
 	<-cancelled
 }
@@ -384,6 +390,7 @@ func TestLegacyHTTPRejections(t *testing.T) {
 		{stage: "initialize", status: 200, body: `{"jsonrpc":"2.0","id":"initialize","result":{"protocolVersion":"2025-06-18","instructions":"` + strings.Repeat("over the limit ", 1<<10) + `"}}`},
 		{stage: "tools/call", status: 503, body: strings.Repeat("unavailable", mcp.DefaultMaxLineLength/10)},
 		{stage: "tools/call", status: 307},
+		{stage: "tools/call", status: 200, body: `{"jsonrpc":"2.0","id":1,"result":{"content":[`},
 	} {
 		t.Run(fmt.Sprintf("%s/%d", tc.stage, tc.status), func(t *testing.T) {
 			var calls atomic.Int32
@@ -406,6 +413,10 @@ func TestLegacyHTTPRejections(t *testing.T) {
 			})
 			response, err := transport.RoundTrip(legacyRequest(t, endpoint, "tools/call", "alice"))
 			if tc.status < 400 {
+				if err == nil {
+					_, err = io.ReadAll(response.Body)
+					response.Body.Close()
+				}
 				if err == nil {
 					t.Fatalf("returned %d", response.StatusCode)
 				}
