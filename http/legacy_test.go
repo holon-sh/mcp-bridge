@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	mcphttp "github.com/holon-sh/mcp-bridge/http"
 	"github.com/holon-sh/mcp-bridge/internal/remote"
@@ -86,7 +85,7 @@ func TestLegacyClients(t *testing.T) {
 }
 
 func TestLegacyClientsEvents(t *testing.T) {
-	cancelled, begun := make(chan struct{}), make(chan struct{})
+	cancelled := make(chan struct{})
 	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		switch r.Header.Get("Mcp-Method") {
@@ -100,15 +99,6 @@ func TestLegacyClientsEvents(t *testing.T) {
 			w.(http.Flusher).Flush()
 			<-r.Context().Done()
 			close(cancelled)
-		case "tools/call":
-			w.Header().Set("Content-Type", "application/json")
-			io.WriteString(w, `{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"begun`)
-			w.(http.Flusher).Flush()
-			select {
-			case <-begun:
-				io.WriteString(w, ` ended"}]}}`)
-			case <-time.After(10 * time.Second):
-			}
 		}
 	})
 	bridge := httptest.NewServer(mcphttp.WithLegacyClients(upstream, proxy.MaxMessageBytes, func(*http.Request, proxy.Request) (json.RawMessage, error) { return nil, nil }))
@@ -140,20 +130,12 @@ func TestLegacyClientsEvents(t *testing.T) {
 	}
 	cancel()
 	<-cancelled
-	result := bufio.NewReader(post(t.Context(), `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"draw"}}`).Body)
-	if text, err := result.ReadString('b'); err != nil {
-		t.Fatalf("the result did not begin before it ended: %q, %v", text, err)
-	}
-	close(begun)
-	if text, err := io.ReadAll(result); string(text) != `egun ended"}]}}` {
-		t.Fatalf("rest of the result = %q, %v", text, err)
-	}
 }
 
 func TestLegacyClientsBoundaries(t *testing.T) {
 	call := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"}}`
-	initialize := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}`
 	long := strings.Repeat("x", 1<<10)
+	initialize := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}`
 	for _, tc := range []struct {
 		name, version, method, body, origin, contentType, challenge, reply, want string
 		upstream, status                                                         int
@@ -168,20 +150,19 @@ func TestLegacyClientsBoundaries(t *testing.T) {
 		{name: "JSON-RPC error", method: "POST", version: "2025-06-18", body: call, upstream: 200, reply: `{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"session inactive","data":{"retry":false}}}`, want: `{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"session inactive","data":{"retry":false}}}`, status: 200},
 		{name: "rewritten result", method: "POST", version: "2025-06-18", body: `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`, upstream: 200, reply: `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"list","outputSchema":{"type":"array"}}]}}`, want: `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"list"}]}}`, status: 200},
 		{name: "rewritten stream", method: "POST", version: "2025-06-18", body: `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`, upstream: 200, contentType: "text/event-stream",
-			reply: ": connected\n\nid: 0\ndata:\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\r\n: keepalive\r\ndata: \"result\":{\"tools\":[{\"name\":\"list\",\"outputSchema\":{\"type\":\"array\"}}]}}\r\n\r\n",
-			want:  ": connected\n\nid: 0\ndata:\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"list\"}]}}\r\n\r\n", status: 200},
-		{name: "output that is not an object", method: "POST", version: "2025-06-18", body: call, upstream: 200,
-			reply: `{"jsonrpc":"2.0","id":1,"result":{"content":[],"structuredContent":["\"` + long + `"]}}`,
-			want:  `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"[\"\\\"` + long + `\"]"}]}}`, status: 200},
-		{name: "output before its content", method: "POST", version: "2025-06-18", body: call, upstream: 200,
-			reply: `{"jsonrpc":"2.0","id":1,"result":{"structuredContent":[1],"\u0063ontent":[{"type":"text","text":"` + long + `"}]}}`,
-			want:  `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"` + long + `"}]}}`, status: 200},
-		{name: "output over the limit before its content", method: "POST", version: "2025-06-18", body: call, upstream: 200,
-			reply: `{"jsonrpc":"2.0","id":1,"result":{"structuredContent":["` + long + `"],"content":[]}}`,
-			want:  `{"jsonrpc":"2.0","id":1,"result":`, status: 200},
-		{name: "schema over the limit", method: "POST", version: "2025-06-18", body: `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`, upstream: 200,
-			reply: `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"outputSchema":{"type":"object","title":"` + long + `"},"name":"a"},{"name":"b","outputSchema":{"type":"object"}}]}}`,
-			want:  `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"a"},{"name":"b","outputSchema":{"type":"object"}}]}}`, status: 200},
+			reply: "id: 0\ndata:\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\r\n: keepalive\r\ndata: \"result\":{\"tools\":[{\"name\":\"list\",\"outputSchema\":{\"type\":\"array\"}}]}}\r\n\r\n",
+			want:  "id: 0\ndata:\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"list\"}]}}\n\n", status: 200},
+		{name: "output without content", method: "POST", version: "2025-06-18", body: call, upstream: 200,
+			reply: `{"jsonrpc":"2.0","id":1,"result":{"content":[],"structuredContent":["\""]}}`,
+			want:  `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"[\"\\\"\"]"}]}}`, status: 200},
+		{name: "output with content", method: "POST", version: "2025-06-18", body: call, upstream: 200,
+			reply: `{"jsonrpc":"2.0","id":1,"result":{"structuredContent":[1],"\u0063ontent":[{"type":"text","text":"one"}]}}`,
+			want:  `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"one"}]}}`, status: 200},
+		{name: "result over the limit", method: "POST", version: "2025-06-18", body: call, upstream: 200,
+			reply: `{"jsonrpc":"2.0","id":1,"result":{"structuredContent":["` + long + `"]}}`, want: `{"jsonrpc":"2.0","id":1,"result":{"structuredContent":["` + long + `"]}}`, status: 200},
+		{name: "event over the limit", method: "POST", version: "2025-06-18", body: call, upstream: 200, contentType: "text/event-stream",
+			reply: "data: {\"method\":\"" + long + "\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[],\"structuredContent\":null}}\n\n",
+			want:  "data: {\"method\":\"" + long + "\"}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n\n", status: 200},
 		{name: "discovery over the limit", method: "POST", body: initialize, upstream: 200,
 			reply: `{"jsonrpc":"2.0","id":1,"result":{"supportedVersions":["2026-07-28"],"capabilities":{},"instructions":"` + long + `"}}`, status: 502},
 		{name: "unreadable discovery", method: "POST", body: initialize, upstream: 200, contentType: "text/event-stream", reply: "event: message\n\n", status: 502},
@@ -199,9 +180,7 @@ func TestLegacyClientsBoundaries(t *testing.T) {
 					w.(http.Flusher).Flush()
 				}
 				for i := range len(tc.reply) {
-					if _, err := io.WriteString(w, tc.reply[i:i+1]); err != nil {
-						return
-					}
+					io.WriteString(w, tc.reply[i:i+1])
 				}
 			})
 			handler := mcphttp.WithLegacyClients(upstream, 1<<10, func(*http.Request, proxy.Request) (json.RawMessage, error) { return nil, nil })

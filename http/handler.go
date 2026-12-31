@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/holon-sh/mcp-bridge/internal/remote"
 	"github.com/holon-sh/mcp-bridge/internal/translate"
 	"github.com/holon-sh/mcp-bridge/proxy"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -170,7 +171,7 @@ func ReadMessage(w http.ResponseWriter, r *http.Request, maxBytes int64) jsonrpc
 		return nil
 	}
 	r.Body = io.NopCloser(bytes.NewReader(data))
-	msg, err := jsonrpc.DecodeMessage(data)
+	msg, err := remote.DecodeMessage(data)
 	if err != nil {
 		WriteError(w, 400, jsonrpc.ID{}, &jsonrpc.Error{Code: jsonrpc.CodeParseError, Message: "invalid JSON-RPC message"})
 		return nil

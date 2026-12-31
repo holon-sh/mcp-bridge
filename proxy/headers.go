@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"iter"
@@ -35,7 +36,6 @@ const (
 // [x-mcp-header]: https://modelcontextprotocol.io/specification/2026-07-28/server/tools#x-mcp-header
 const paramPrefix = "Mcp-Param-"
 
-// headerProperty is the schema of an argument, with only the properties that have a header or a property that does.
 type headerProperty struct {
 	Header     string                    `json:"x-mcp-header"`
 	Properties map[string]headerProperty `json:"properties"`
@@ -46,11 +46,7 @@ func (p *headerProperty) UnmarshalJSON(schema []byte) error {
 		return nil
 	}
 	type object headerProperty
-	err := json.Unmarshal(schema, (*object)(p))
-	maps.DeleteFunc(p.Properties, func(_ string, property headerProperty) bool {
-		return property.Header == "" && len(property.Properties) == 0
-	})
-	return err
+	return json.Unmarshal(schema, (*object)(p))
 }
 
 // headerArgument is a request argument and the MCP HTTP header that carries it.
@@ -76,31 +72,28 @@ func schemaArguments(inputSchema, rawArguments json.RawMessage) ([]headerArgumen
 	}
 	var headers []headerArgument
 	var collect func(map[string]headerProperty, json.RawMessage)
-	collect = func(properties map[string]headerProperty, rawArguments json.RawMessage) {
-		if len(properties) == 0 {
-			return
-		}
+	collect = func(properties map[string]headerProperty, object json.RawMessage) {
 		var arguments map[string]json.RawMessage
-		_ = json.Unmarshal(rawArguments, &arguments)
+		_ = json.Unmarshal(object, &arguments)
 		for name, property := range properties {
-			raw := arguments[name]
 			if property.Header != "" {
-				headers = append(headers, headerArgument{paramPrefix + property.Header, primitive(raw)})
+				headers = append(headers, headerArgument{paramPrefix + property.Header, primitive(arguments[name])})
 			}
-			collect(property.Properties, raw)
+			collect(property.Properties, arguments[name])
 		}
 	}
 	collect(schema.Properties, rawArguments)
 	return headers, nil
 }
 
-// primitive decodes a string, number, boolean or null, and returns any other value as it is.
-func primitive(raw json.RawMessage) (value any) {
-	if len(raw) > 0 && (raw[0] == '{' || raw[0] == '[') {
-		return raw
+// primitive decodes a string, number, boolean or null, and returns any other
+// value as it is.
+func primitive(value json.RawMessage) (decoded any) {
+	if kind := jsontext.Value(value).Kind(); kind == '{' || kind == '[' {
+		return value
 	}
-	_ = json.Unmarshal(raw, &value)
-	return value
+	_ = json.Unmarshal(value, &decoded)
+	return decoded
 }
 
 // ListTools lists all of a server's tools, as [Pages] lists tools/list with
@@ -469,7 +462,10 @@ func ParseRequest(headers http.Header, message jsonrpc.Message, expected string)
 	if version != expected {
 		return parsed, Mismatch(HeaderProtocolVersion)
 	}
-	var info mcp.Implementation
+	var info struct {
+		mcp.Implementation
+		Icons []struct{} `json:"icons"` // checked, not kept: an icon takes 70 times its text
+	}
 	var capabilities map[string]json.RawMessage
 	_ = json.Unmarshal(parsed.Meta[mcp.MetaKeyClientCapabilities], &capabilities)
 	rawInfo := parsed.Meta[mcp.MetaKeyClientInfo]

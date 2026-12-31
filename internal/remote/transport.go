@@ -2,7 +2,6 @@ package remote
 
 import (
 	"cmp"
-	"mime"
 	"net/http"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -20,7 +19,7 @@ func Streamable(t mcp.StreamableClientTransport, maxBytes int, roundTrip func(ht
 		if err != nil {
 			return nil, err
 		}
-		if media, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type")); media != "text/event-stream" {
+		if !IsEventStream(response.Header) {
 			response.Body = http.MaxBytesReader(nil, response.Body, int64(maxBytes))
 		}
 		return response, nil

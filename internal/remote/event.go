@@ -3,9 +3,13 @@ package remote
 import (
 	"bufio"
 	"bytes"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"io"
 	"iter"
+	"mime"
+	"net/http"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 )
@@ -27,7 +31,7 @@ func Events(r io.Reader, maxBytes int) iter.Seq2[jsonrpc.Message, error] {
 			line := lines.Bytes()
 			if !more || len(line) == 0 {
 				if data = bytes.TrimSuffix(data, []byte("\n")); len(data) > 0 && (event == "" || event == "message") {
-					if !yield(jsonrpc.DecodeMessage(data)) {
+					if !yield(DecodeMessage(data)) {
 						return
 					}
 				}
@@ -56,12 +60,55 @@ func Events(r io.Reader, maxBytes int) iter.Seq2[jsonrpc.Message, error] {
 	}
 }
 
-// Reply is the first JSON-RPC response in the event stream r.
-func Reply(r io.Reader, maxBytes int) *jsonrpc.Response {
-	for message := range Events(r, maxBytes) {
+// Messages yields the JSON-RPC messages in the body of an HTTP answer with
+// header: those of its [Events], or its one message of at most maxBytes.
+func Messages(header http.Header, body io.Reader, maxBytes int) iter.Seq2[jsonrpc.Message, error] {
+	if IsEventStream(header) {
+		return Events(body, maxBytes)
+	}
+	return func(yield func(jsonrpc.Message, error) bool) {
+		data, err := io.ReadAll(http.MaxBytesReader(nil, io.NopCloser(body), int64(maxBytes)))
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		yield(DecodeMessage(data))
+	}
+}
+
+// Reply is the first JSON-RPC response of the [Messages].
+func Reply(header http.Header, body io.Reader, maxBytes int) *jsonrpc.Response {
+	for message := range Messages(header, body, maxBytes) {
 		if reply, ok := message.(*jsonrpc.Response); ok {
 			return reply
 		}
 	}
 	return nil
+}
+
+func IsEventStream(header http.Header) bool {
+	media, _, _ := mime.ParseMediaType(header.Get("Content-Type"))
+	return media == "text/event-stream"
+}
+
+// DecodeMessage decodes a message as [jsonrpc.DecodeMessage] does, which would
+// decode any value as the ID and take up to 80 times its size.
+func DecodeMessage(data []byte) (jsonrpc.Message, error) {
+	var message struct {
+		ID scalar `json:"id"`
+	}
+	in := jsontext.NewDecoder(bytes.NewBuffer(data), jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true))
+	if err := json.UnmarshalDecode(in, &message); err != nil {
+		return nil, err
+	}
+	return jsonrpc.DecodeMessage(data)
+}
+
+type scalar struct{}
+
+func (scalar) UnmarshalJSONFrom(in *jsontext.Decoder) error {
+	if kind := in.PeekKind(); kind == '{' || kind == '[' {
+		return errors.New("the ID of a JSON-RPC message must be a string or a number")
+	}
+	return in.SkipValue()
 }
