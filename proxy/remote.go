@@ -131,7 +131,7 @@ func legacyAnswer(method string, status int, reply *jsonrpc.Response) bool {
 // legacy answers request with what a legacy server answers it in a session of
 // its own.
 func (t legacyFallback) legacy(r *http.Request, request Request) (*http.Response, error) {
-	s := &legacySession{t, r.Clone(r.Context())}
+	s := legacySession{t, (&http.Request{URL: r.URL, Header: r.Header.Clone()}).WithContext(r.Context())}
 	maps.DeleteFunc(s.Header, func(key string, _ []string) bool {
 		lower := strings.ToLower(key)
 		return strings.HasPrefix(lower, "mcp-") || slices.Contains([]string{"last-event-id", "content-length"}, lower)
@@ -162,9 +162,9 @@ func (t legacyFallback) legacy(r *http.Request, request Request) (*http.Response
 
 const headerSession = "Mcp-Session-Id"
 
-// legacySession is a session with a legacy server for one request, whose URL,
-// context and headers its messages have. go-sdk's client would decode results
-// into Go values.
+// legacySession is a session with a legacy server for one request. Its messages
+// have the URL, context and headers of Request. go-sdk's client, or its
+// connection alone, would decode results, IDs and _meta into Go values.
 type legacySession struct {
 	legacyFallback
 	*http.Request
@@ -176,7 +176,7 @@ type refusal struct{ *http.Response }
 func (r refusal) Error() string { return r.Status }
 
 // relay initializes the session and returns the server's response to request.
-func (s *legacySession) relay(request Request) (*jsonrpc.Response, error) {
+func (s legacySession) relay(request Request) (*jsonrpc.Response, error) {
 	info := request.Meta[mcp.MetaKeyClientInfo]
 	if info == nil {
 		info, _ = json.Marshal(translate.Bridge)
@@ -235,7 +235,7 @@ func (s *legacySession) relay(request Request) (*jsonrpc.Response, error) {
 // ask returns the server's response to request, or nothing to a notification. It
 // answers what the server asks meanwhile, which can only ping a client without
 // capabilities.
-func (s *legacySession) ask(request *jsonrpc.Request) (*jsonrpc.Response, error) {
+func (s legacySession) ask(request *jsonrpc.Request) (*jsonrpc.Response, error) {
 	answer, err := s.send(s.Context(), http.MethodPost, request)
 	if err != nil {
 		return nil, err
@@ -273,7 +273,7 @@ func (s *legacySession) ask(request *jsonrpc.Request) (*jsonrpc.Response, error)
 }
 
 // send sends message, or an empty body, in the session.
-func (s *legacySession) send(ctx context.Context, method string, message jsonrpc.Message) (*http.Response, error) {
+func (s legacySession) send(ctx context.Context, method string, message jsonrpc.Message) (*http.Response, error) {
 	var body []byte
 	if message != nil {
 		body, _ = jsonrpc.EncodeMessage(message)
@@ -287,7 +287,7 @@ func (s *legacySession) send(ctx context.Context, method string, message jsonrpc
 }
 
 // tell sends what needs no answer, even if nobody waits for the request's.
-func (s *legacySession) tell(method string, message jsonrpc.Message) {
+func (s legacySession) tell(method string, message jsonrpc.Message) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.Context()), 5*time.Second)
 	defer cancel()
 	if answer, err := s.send(ctx, method, message); err == nil {
@@ -297,7 +297,7 @@ func (s *legacySession) tell(method string, message jsonrpc.Message) {
 
 // end ends the session. If nobody waits for the response to the request with id,
 // it cancels that first.
-func (s *legacySession) end(id jsonrpc.ID) {
+func (s legacySession) end(id jsonrpc.ID) {
 	if s.Context().Err() != nil && s.Header.Get(HeaderProtocolVersion) != "" {
 		params, _ := json.Marshal(&mcp.CancelledParams{RequestID: id.Raw()})
 		s.tell(http.MethodPost, &jsonrpc.Request{Method: "notifications/cancelled", Params: params})

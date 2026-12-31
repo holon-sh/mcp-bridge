@@ -85,11 +85,7 @@ var legacyHTTPVersions = []string{"2025-11-25", "2025-06-18", "2025-03-26"}
 func initializeLegacy(w http.ResponseWriter, r *http.Request, next, lifecycle http.Handler, maxMessageBytes int64, request *jsonrpc.Request) {
 	params, _ := json.Marshal(&mcp.DiscoverParams{Meta: clientMeta()})
 	discovery, reply := record(next, currentRequest(r, &jsonrpc.Request{ID: request.ID, Method: proxy.MethodDiscover, Params: params}), maxMessageBytes)
-	switch {
-	case reply == nil && discovery.Code == http.StatusOK:
-		WriteError(w, 502, request.ID, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "invalid server/discover reply"})
-		return
-	case reply == nil || reply.Error != nil:
+	if discovery.Code != http.StatusOK || reply != nil && reply.Error != nil {
 		copyResponse(w, discovery)
 		return
 	}
@@ -108,7 +104,7 @@ func initializeLegacy(w http.ResponseWriter, r *http.Request, next, lifecycle ht
 			ServerInfo *json.RawMessage `json:"io.modelcontextprotocol/serverInfo"`
 		} `json:"_meta"`
 	}
-	if json.Unmarshal(reply.Result, &discovered) != nil {
+	if reply == nil || json.Unmarshal(reply.Result, &discovered) != nil {
 		WriteError(w, 502, request.ID, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "invalid server/discover result"})
 		return
 	}

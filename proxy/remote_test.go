@@ -470,6 +470,14 @@ func TestMessagesStayUndecoded(t *testing.T) {
 			}
 		}
 	}
+	serve := func(method string) func(string) {
+		return func(answer string) {
+			next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, answer) })
+			r := httptest.NewRequest("POST", "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"`+method+`","params":{"name":"echo"}}`))
+			r.Header.Set("Content-Type", "application/json")
+			mcphttp.WithLegacyClients(next, 1<<20, func(*http.Request, proxy.Request) (json.RawMessage, error) { return nil, nil }).ServeHTTP(httptest.NewRecorder(), r)
+		}
+	}
 	const params = `{"name":"echo","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}`
 	for _, tc := range []struct {
 		name, text string
@@ -481,12 +489,8 @@ func TestMessagesStayUndecoded(t *testing.T) {
 		{"argument headers", `{"name":"echo","arguments":{"a":` + list + `}}`, func(params string) {
 			_ = proxy.SetToolHeaders(http.Header{}, &jsonrpc.Request{Method: "tools/call", Params: json.RawMessage(params)}, json.RawMessage(`{"properties":{"b":{"x-mcp-header":"B"}}}`))
 		}},
-		{"result for a 2025 client", `{"jsonrpc":"2.0","id":1,"result":` + result + `}`, func(answer string) {
-			next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, answer) })
-			r := httptest.NewRequest("POST", "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"}}`))
-			r.Header.Set("Content-Type", "application/json")
-			mcphttp.WithLegacyClients(next, 1<<20, func(*http.Request, proxy.Request) (json.RawMessage, error) { return nil, nil }).ServeHTTP(httptest.NewRecorder(), r)
-		}},
+		{"result for a 2025 client", `{"jsonrpc":"2.0","id":1,"result":` + result + `}`, serve("tools/call")},
+		{"discovery for a 2025 client", `{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"experimental":{"a":` + list + `}},"_meta":{"io.modelcontextprotocol/serverInfo":{"icons":` + list + `}}}}`, serve("initialize")},
 	} {
 		if allocations := testing.AllocsPerRun(1, func() { tc.handle(tc.text) }); allocations > values/4 {
 			t.Errorf("%s: %.0f allocations for lists of %d values", tc.name, allocations, values)

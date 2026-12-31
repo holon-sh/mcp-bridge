@@ -80,12 +80,13 @@ func StructuredOutput(result json.RawMessage) json.RawMessage {
 
 // objectOutputs drops the output schemas in tools that are not of objects.
 func objectOutputs(tools jsontext.Value) (_ jsontext.Value, changed bool) {
-	var kept bytes.Buffer
-	in, out := jsontext.NewDecoder(bytes.NewBuffer(tools), verbatim), jsontext.NewEncoder(&kept, verbatim)
-	if list, err := in.ReadToken(); err != nil || list.Kind() != '[' {
+	if tools.Kind() != '[' {
 		return tools, false
 	}
-	_ = out.WriteToken(jsontext.BeginArray)
+	var kept bytes.Buffer
+	in, out := jsontext.NewDecoder(bytes.NewBuffer(tools), verbatim), jsontext.NewEncoder(&kept, verbatim)
+	list, _ := in.ReadToken()
+	_ = out.WriteToken(list)
 	for in.PeekKind() != ']' {
 		var tool struct {
 			OutputSchema jsontext.Value `json:"outputSchema,omitzero"`
@@ -123,15 +124,18 @@ func AppExtension(extensions map[string]any) map[string]any {
 // dropped: the two protocols deliver those notifications differently.
 func Capabilities(upstream *mcp.ServerCapabilities) *mcp.ServerCapabilities {
 	upstream = cmp.Or(upstream, &mcp.ServerCapabilities{})
-	caps := &mcp.ServerCapabilities{Completions: upstream.Completions, Extensions: AppExtension(upstream.Extensions)}
-	if upstream.Tools != nil {
-		caps.Tools = &mcp.ToolCapabilities{}
+	return &mcp.ServerCapabilities{
+		Completions: upstream.Completions,
+		Tools:       withoutFlags(upstream.Tools),
+		Prompts:     withoutFlags(upstream.Prompts),
+		Resources:   withoutFlags(upstream.Resources),
+		Extensions:  AppExtension(upstream.Extensions),
 	}
-	if upstream.Prompts != nil {
-		caps.Prompts = &mcp.PromptCapabilities{}
+}
+
+func withoutFlags[T any](capability *T) *T {
+	if capability == nil {
+		return nil
 	}
-	if upstream.Resources != nil {
-		caps.Resources = &mcp.ResourceCapabilities{}
-	}
-	return caps
+	return new(T)
 }
