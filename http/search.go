@@ -30,7 +30,7 @@ import (
 // call or a page of next's tools that is larger with its notifications. Wrap the
 // result with [WithLegacyClients] to serve 2025 clients too.
 func WithSearch(next http.Handler, maxMessageBytes int64) http.Handler {
-	s := &search{next: next, maxMessageBytes: maxMessageBytes}
+	s := &search{next: next, maxMessageBytes: cmp.Or(maxMessageBytes, mcp.DefaultMaxRequestBodyBytes)}
 	own := mcp.NewStreamableHTTPHandler(s.server, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, MaxRequestBodyBytes: maxMessageBytes})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch method, name, _ := proxy.ParseHeaders(r.Header, proxy.CurrentVersion); {
