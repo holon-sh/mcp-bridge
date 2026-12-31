@@ -5,8 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -26,10 +26,11 @@ import (
 //
 // It reads next's tools with each request's headers and _meta, and keeps them
 // for as long as every page of next's tools/list is public and has a ttlMs.
-// A request body larger than maxMessageBytes is rejected. Wrap the result with
-// [WithLegacyClients] to serve 2025 clients too.
+// A request body larger than maxMessageBytes is rejected, and so is an answer to
+// call or a page of next's tools that is larger with its notifications. Wrap the
+// result with [WithLegacyClients] to serve 2025 clients too.
 func WithSearch(next http.Handler, maxMessageBytes int64) http.Handler {
-	s := &search{next: next}
+	s := &search{next: next, maxMessageBytes: cmp.Or(maxMessageBytes, mcp.DefaultMaxRequestBodyBytes)}
 	own := mcp.NewStreamableHTTPHandler(s.server, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, MaxRequestBodyBytes: maxMessageBytes})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch method, name, _ := proxy.ParseHeaders(r.Header, proxy.CurrentVersion); {
@@ -67,8 +68,9 @@ var (
 )
 
 type search struct {
-	next   http.Handler
-	cached atomic.Pointer[catalog]
+	next            http.Handler
+	maxMessageBytes int64
+	cached          atomic.Pointer[catalog]
 }
 
 type catalog struct {
@@ -126,14 +128,29 @@ func (s *search) server(r *http.Request) *mcp.Server {
 		}
 		return nil, map[string]any{"tools": definitions}, nil
 	})
-	mcp.AddTool(server, &callTool, func(ctx context.Context, request *mcp.CallToolRequest, input callInput) (*mcp.CallToolResult, any, error) {
-		result, err := s.call(r, request, input)
-		return result, nil, err
+	var called rawResult
+	mcp.AddTool(server, &callTool, func(ctx context.Context, request *mcp.CallToolRequest, input callInput) (_ *mcp.CallToolResult, _ any, err error) {
+		called.RawMessage, err = s.call(r, request, input)
+		return nil, nil, err
+	})
+	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
+			result, err := next(ctx, method, request)
+			if called.RawMessage != nil {
+				return &called, nil
+			}
+			return result, err
+		}
 	})
 	return server
 }
 
-func (s *search) call(r *http.Request, request *mcp.CallToolRequest, input callInput) (*mcp.CallToolResult, error) {
+type rawResult struct {
+	mcp.ResultBase
+	json.RawMessage
+}
+
+func (s *search) call(r *http.Request, request *mcp.CallToolRequest, input callInput) (json.RawMessage, error) {
 	tools, err := s.list(r, request.Params.Meta)
 	if err != nil {
 		return nil, err
@@ -150,21 +167,14 @@ func (s *search) call(r *http.Request, request *mcp.CallToolRequest, input callI
 	if err := proxy.SetToolHeaders(forwarded.Header, call, tool.InputSchema); err != nil {
 		return nil, err
 	}
-	reply, err := s.send(forwarded)
-	if err != nil {
-		return nil, err
-	}
-	result := &mcp.CallToolResult{}
-	return result, json.Unmarshal(reply, result)
+	return s.send(forwarded)
 }
 
 func (s *search) send(request *http.Request) (json.RawMessage, error) {
-	response := httptest.NewRecorder()
-	s.next.ServeHTTP(response, request)
-	reply := recordedReply(response)
+	response, reply := record(s.next, request, int(s.maxMessageBytes))
 	switch {
 	case reply == nil:
-		return nil, errors.New(request.Header.Get(proxy.HeaderMethod) + " answered HTTP " + http.StatusText(response.Code))
+		return nil, fmt.Errorf("%s answered HTTP %d without a response of up to %d bytes", request.Header.Get(proxy.HeaderMethod), response.Code, s.maxMessageBytes)
 	case reply.Error != nil:
 		return nil, reply.Error
 	}

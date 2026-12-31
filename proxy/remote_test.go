@@ -1,10 +1,12 @@
 package proxy_test
 
 import (
+	"bytes"
 	"cmp"
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,7 +40,7 @@ func TestNativeDiscoveryStreams(t *testing.T) {
 			Header:     http.Header{"Content-Type": {"text/event-stream; charset=utf-8"}},
 			Body:       io.NopCloser(io.MultiReader(strings.NewReader(events), unsent)),
 		}, nil
-	}))
+	}), 1<<10)
 	notifications, _ := http.NewRequest(http.MethodGet, "https://example.com", nil)
 	for _, r := range []*http.Request{legacyRequest(t, "https://example.com", "server/discover", "alice"), notifications} {
 		response, err := transport.RoundTrip(r)
@@ -54,7 +57,7 @@ func legacyTestTransport(t *testing.T, handler http.HandlerFunc) (http.RoundTrip
 	t.Helper()
 	upstream := httptest.NewTLSServer(handler)
 	t.Cleanup(upstream.Close)
-	return proxy.NewRemoteTransport(upstream.Client().Transport), upstream.URL
+	return proxy.NewRemoteTransport(upstream.Client().Transport, 1<<10), upstream.URL
 }
 
 func legacyTestRejectCurrent(handler http.Handler) http.HandlerFunc {
@@ -233,7 +236,18 @@ func TestLegacyCompatibility(t *testing.T) {
 	}
 }
 
+func canonical(t *testing.T, text string) string {
+	t.Helper()
+	value := jsontext.Value(text)
+	if err := value.Canonicalize(jsontext.CanonicalizeRawInts(false)); err != nil {
+		t.Fatalf("%q: %v", text, err)
+	}
+	return string(value)
+}
+
 func TestLegacyServerAnswers(t *testing.T) {
+	long := `{"jsonrpc":"2.0","id":1,"result":{"content":[]`
+	long += strings.Repeat(" ", 1<<10+1-len(long+"}}")) + "}}"
 	const discovery = `{"jsonrpc":"2.0","id":1,"result":{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"legacy","version":"1"}},"resultType":"complete","cacheScope":"private","ttlMs":0}}`
 	for _, tc := range []struct {
 		name   string
@@ -245,7 +259,6 @@ func TestLegacyServerAnswers(t *testing.T) {
 		legacy bool
 	}{
 		{name: "TypeScript SDK rejection", status: 400, legacy: true, body: `{"jsonrpc":"2.0","error":{"code":-32000,"message":"Bad Request: Unsupported protocol version: 2026-07-28 (supported versions: 2025-11-25, 2025-06-18)"},"id":null}`},
-		{name: "plain rejection", status: 400, legacy: true, media: "text/plain; charset=utf-8", body: "Bad Request: Unsupported protocol version"},
 		{
 			name: "streamed discovery rejection", method: "server/discover", status: 200, legacy: true, media: "text/event-stream",
 			body: "id: 0\ndata:\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"level\":\"info\",\"data\":\"starting\"}}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"server/discover\"}}\n\n",
@@ -259,21 +272,30 @@ func TestLegacyServerAnswers(t *testing.T) {
 		{name: "discovery authentication", method: "server/discover", status: 401, body: `{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"method not found"}}`},
 		{
 			name: "legacy result", status: 200, body: `{"jsonrpc":"2.0","id":1,"result":{"content":[]}}`,
-			want: `{"jsonrpc":"2.0","id":1,"result":{"cacheScope":"private","content":[],"resultType":"complete","ttlMs":0}}`,
+			want: `{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","cacheScope":"private","ttlMs":0,"content":[]}}`,
 		},
 		{name: "native discovery", method: "server/discover", status: 200, body: `{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"resources":{},"tools":{"listChanged":true}}}}`},
-		{name: "oversized ordinary answer", status: 200, body: strings.Repeat("ordinary upstream answer", mcp.DefaultMaxLineLength/10)},
+		{name: "legacy result over the limit", status: 200, body: long},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls, executions atomic.Int32
+			pongs := make(chan *jsonrpc.Response, 1)
 			provider := legacyTestProvider(func(w http.ResponseWriter, _ *http.Request, req *jsonrpc.Request) {
 				executions.Add(1)
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"jsonrpc": "2.0", "id": req.ID.Raw(), "result": &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "legacy"}}},
-				})
+				w.Header().Set("Content-Type", "text/event-stream")
+				io.WriteString(w, "data: {\"jsonrpc\":\"2.0\",\"id\":\"other\",\"result\":{}}\n\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":\"ping\"}\n\n")
+				w.(http.Flusher).Flush()
+				if pong := <-pongs; pong.ID.Raw() != "ping" || string(pong.Result) != "{}" {
+					t.Errorf("ping answered with %+v", pong)
+				}
+				fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":%v,\"error\":null,\n: keepalive\ndata: \"result\":{\"content\":[],\"structuredContent\":{\"id\":9007199254740993}}}\n\n", req.ID.Raw())
 			})
 			transport, endpoint := legacyTestTransport(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Mcp-Protocol-Version") != proxy.CurrentVersion {
+					if pong, ok := mcphttp.ReadMessage(w, r, mcp.DefaultMaxLineLength).(*jsonrpc.Response); ok {
+						pongs <- pong
+						return
+					}
 					provider.ServeHTTP(w, r)
 					return
 				}
@@ -292,10 +314,8 @@ func TestLegacyServerAnswers(t *testing.T) {
 			defer response.Body.Close()
 			body, err := io.ReadAll(response.Body)
 			if tc.legacy {
-				var got, want any
-				_ = json.Unmarshal(body, &got)
-				_ = json.Unmarshal([]byte(cmp.Or(tc.want, `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"legacy"}],"resultType":"complete","cacheScope":"private","ttlMs":0}}`)), &want)
-				if err != nil || response.StatusCode != 200 || !reflect.DeepEqual(got, want) || calls.Load() != 1 || executions.Load() > 1 {
+				want := cmp.Or(tc.want, `{"jsonrpc":"2.0","id":1,"result":{"content":[],"structuredContent":{"id":9007199254740993},"resultType":"complete","cacheScope":"private","ttlMs":0}}`)
+				if err != nil || response.StatusCode != 200 || canonical(t, string(body)) != canonical(t, want) || calls.Load() != 1 || executions.Load() > 1 {
 					t.Fatalf("not asked once in a legacy session: %d %s, calls %d, executions %d, error %v", response.StatusCode, body, calls.Load(), executions.Load(), err)
 				}
 				return
@@ -308,11 +328,11 @@ func TestLegacyServerAnswers(t *testing.T) {
 }
 
 func TestLegacyCancellationDoesNotReplayTool(t *testing.T) {
-	cancelled := make(chan struct{})
+	cancelled, returned, told := make(chan struct{}), make(chan struct{}), make(chan string, 1)
 	var executions atomic.Int32
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	transport, endpoint := legacyTestTransport(t, legacyTestProvider(func(_ http.ResponseWriter, r *http.Request, _ *jsonrpc.Request) {
+	upstream := httptest.NewTLSServer(legacyTestProvider(func(_ http.ResponseWriter, r *http.Request, _ *jsonrpc.Request) {
 		if executions.Add(1) != 1 {
 			t.Error("cancelled tool was replayed")
 			return
@@ -321,7 +341,22 @@ func TestLegacyCancellationDoesNotReplayTool(t *testing.T) {
 		<-r.Context().Done()
 		close(cancelled)
 	}))
-	response, err := transport.RoundTrip(legacyRequest(t, endpoint, "tools/call", "alice").WithContext(ctx))
+	defer upstream.Close()
+	transport := proxy.NewRemoteTransport(remote.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		sent, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(sent), "notifications/cancelled") {
+			select {
+			case <-returned:
+				told <- string(sent)
+			case <-r.Context().Done():
+				told <- "nothing until its caller stopped waiting"
+			}
+		}
+		r.Body = io.NopCloser(bytes.NewReader(sent))
+		return upstream.Client().Transport.RoundTrip(r)
+	}), 1<<10)
+	response, err := transport.RoundTrip(legacyRequest(t, upstream.URL, "tools/call", "alice").WithContext(ctx))
+	close(returned)
 	if response != nil {
 		response.Body.Close()
 	}
@@ -329,6 +364,9 @@ func TestLegacyCancellationDoesNotReplayTool(t *testing.T) {
 		t.Fatalf("expected cancellation, got %v", err)
 	}
 	<-cancelled
+	if message := <-told; message != `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}` {
+		t.Fatalf("told the server %s", message)
+	}
 }
 
 func TestLegacyFailuresDoNotReplayTools(t *testing.T) {
@@ -363,8 +401,10 @@ func TestLegacyHTTPRejections(t *testing.T) {
 		status      int
 	}{
 		{stage: "initialize", status: 401, body: `{"error":"invalid_token"}`},
-		{stage: "tools/call", status: 503, body: strings.Repeat("unavailable", mcp.DefaultMaxLineLength/10)},
+		{stage: "tools/call", status: 503, body: strings.Repeat("unavailable", 1<<10)},
 		{stage: "tools/call", status: 307},
+		{stage: "tools/call", status: 200, body: `{"jsonrpc":"2.0","id":$ID,"result":{"content":[`},
+		{stage: "tools/call", status: 200, body: `{"jsonrpc":"2.0","id":$ID,"result":{"content":[],"text":"` + strings.Repeat("x", 1<<10) + `"}}`},
 	} {
 		t.Run(fmt.Sprintf("%s/%d", tc.stage, tc.status), func(t *testing.T) {
 			var calls atomic.Int32
@@ -379,16 +419,16 @@ func TestLegacyHTTPRejections(t *testing.T) {
 					return
 				}
 				calls.Add(1)
-				for key, value := range map[string]string{"WWW-Authenticate": "Bearer", "Retry-After": "10", "Location": "/moved", "Set-Cookie": "session=1", "Mcp-Session-Id": "1"} {
+				for key, value := range map[string]string{"Content-Type": "application/json", "WWW-Authenticate": "Bearer", "Retry-After": "10", "Location": "/moved", "Set-Cookie": "session=1", "Mcp-Session-Id": "1"} {
 					w.Header().Set(key, value)
 				}
 				w.WriteHeader(tc.status)
-				io.WriteString(w, tc.body)
+				io.WriteString(w, strings.Replace(tc.body, "$ID", fmt.Sprint(request.ID.Raw()), 1))
 			})
 			response, err := transport.RoundTrip(legacyRequest(t, endpoint, "tools/call", "alice"))
 			if tc.status < 400 {
 				if err == nil {
-					t.Fatalf("returned redirect %d", response.StatusCode)
+					t.Fatalf("returned HTTP %d", response.StatusCode)
 				}
 				return
 			}
@@ -402,5 +442,88 @@ func TestLegacyHTTPRejections(t *testing.T) {
 				t.Fatalf("rejection lost or replayed: status %d, body %.40s, headers %v, calls %d", response.StatusCode, body, response.Header, calls.Load())
 			}
 		})
+	}
+}
+
+func TestMessagesStayUndecoded(t *testing.T) {
+	const size = 1 << 16
+	members := `{"":0`
+	for i := 0; len(members) < size; i++ {
+		members += fmt.Sprintf(`,"%d":0`, i)
+	}
+	type values struct{ list, object string }
+	many := values{"[{}" + strings.Repeat(",{}", size/len(",{}")) + "]", members + "}"}
+	one := values{`[{"":"` + strings.Repeat("x", size) + `"}]`, `{"":"` + strings.Repeat("x", size) + `"}`}
+	relay := func(answer, params string) error {
+		transport := proxy.NewRemoteTransport(remote.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			sent, _ := io.ReadAll(r.Body)
+			message, _ := jsonrpc.DecodeMessage(sent)
+			status, id := http.StatusOK, []byte("null")
+			if r.Header.Get("Mcp-Protocol-Version") == proxy.CurrentVersion {
+				status = http.StatusBadRequest
+			} else if request, ok := message.(*jsonrpc.Request); ok {
+				id, _ = json.Marshal(request.ID.Raw())
+			}
+			body := io.NopCloser(strings.NewReader(strings.Replace(answer, "$ID", string(id), 1)))
+			return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}}, Body: body}, nil
+		}), 1<<20)
+		r, _ := http.NewRequest("POST", "https://example.com", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo",`+params+`}}`))
+		r.Header = http.Header{"Mcp-Protocol-Version": {proxy.CurrentVersion}, "Mcp-Method": {"tools/call"}, "Mcp-Name": {"echo"}}
+		response, err := transport.RoundTrip(r)
+		if err == nil {
+			err = response.Body.Close()
+		}
+		return err
+	}
+	serve := func(method, answer string) error {
+		next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, answer) })
+		r := httptest.NewRequest("POST", "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"`+method+`","params":{"name":"echo"}}`))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Accept", "application/json, text/event-stream")
+		w := httptest.NewRecorder()
+		mcphttp.WithLegacyClients(next, 1<<20, func(*http.Request, proxy.Request) (json.RawMessage, error) { return nil, nil }).ServeHTTP(w, r)
+		if w.Body.Len() < size {
+			return errors.New(w.Body.String())
+		}
+		return nil
+	}
+	const answer, meta = `{"jsonrpc":"2.0","id":$ID,"result":{"protocolVersion":"2025-06-18"}}`, `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}`
+	for name, handle := range map[string]func(values) error{
+		"result of a 2025 server": func(v values) error {
+			return relay(`{"jsonrpc":"2.0","id":$ID,"result":{"protocolVersion":"2025-06-18","serverInfo":{"icons":`+v.list+`},"content":`+v.list+`,"structuredContent":`+v.object+`}}`, meta+"}")
+		},
+		"ID from a server": func(v values) error {
+			if relay(`{"jsonrpc":"2.0","result":{},"id":`+v.list+`}`, meta+"}") == nil {
+				return errors.New("accepted the ID")
+			}
+			return nil
+		},
+		"metadata of a request": func(v values) error {
+			return relay(answer, meta+`,"trace":`+v.object+`,"io.modelcontextprotocol/clientInfo":{"name":"c","version":"1","icons":`+v.list+`}}`)
+		},
+		"arguments of a request": func(v values) error {
+			return proxy.SetToolHeaders(http.Header{}, &jsonrpc.Request{Method: "tools/call", Params: json.RawMessage(`{"name":"echo","arguments":` + v.object + `}`)}, json.RawMessage(`{"properties":{"b":{"x-mcp-header":"B"}}}`))
+		},
+		"result for a 2025 client": func(v values) error {
+			return serve("tools/call", `{"jsonrpc":"2.0","id":1,"result":{"content":`+v.list+`,"structuredContent":[],"_meta":`+v.object+`}}`)
+		},
+		"discovery for a 2025 client": func(v values) error {
+			return serve("initialize", `{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"experimental":{"a":`+v.list+`}},"_meta":{"io.modelcontextprotocol/serverInfo":{"icons":`+v.list+`}}}}`)
+		},
+	} {
+		allocated := func(v values) uint64 {
+			var before, after runtime.MemStats
+			_ = handle(v)
+			runtime.ReadMemStats(&before)
+			err := handle(v)
+			runtime.ReadMemStats(&after)
+			if err != nil {
+				t.Errorf("%s: %v", name, err)
+			}
+			return after.TotalAlloc - before.TotalAlloc
+		}
+		if got, want := allocated(many), allocated(one); got > 2*want {
+			t.Errorf("%s: many values took %d bytes, one of the same size %d", name, got, want)
+		}
 	}
 }

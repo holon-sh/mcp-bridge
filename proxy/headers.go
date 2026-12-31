@@ -1,9 +1,12 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"iter"
@@ -69,22 +72,37 @@ func schemaArguments(inputSchema, rawArguments json.RawMessage) ([]headerArgumen
 	if err := json.Unmarshal(inputSchema, &schema); err != nil {
 		return nil, err
 	}
-	var arguments map[string]any
-	_ = json.Unmarshal(rawArguments, &arguments)
 	var headers []headerArgument
-	var collect func(map[string]headerProperty, map[string]any)
-	collect = func(properties map[string]headerProperty, arguments map[string]any) {
-		for name, property := range properties {
-			value := arguments[name]
-			if property.Header != "" {
-				headers = append(headers, headerArgument{paramPrefix + property.Header, value})
+	var collect func(map[string]headerProperty, json.RawMessage)
+	collect = func(properties map[string]headerProperty, object json.RawMessage) {
+		arguments := map[string]json.RawMessage{}
+		in := jsontext.NewDecoder(bytes.NewBuffer(object), json.DefaultOptionsV1())
+		for begin, _ := in.ReadToken(); begin.Kind() == '{' && in.PeekKind() == '"'; {
+			token, _ := in.ReadToken()
+			name := token.String()
+			value, _ := in.ReadValue()
+			if _, declared := properties[name]; declared {
+				end := int(in.InputOffset())
+				arguments[name] = object[end-len(value) : end]
 			}
-			nested, _ := value.(map[string]any)
-			collect(property.Properties, nested)
+		}
+		for name, property := range properties {
+			if property.Header != "" {
+				headers = append(headers, headerArgument{paramPrefix + property.Header, primitive(arguments[name])})
+			}
+			collect(property.Properties, arguments[name])
 		}
 	}
-	collect(schema.Properties, arguments)
+	collect(schema.Properties, rawArguments)
 	return headers, nil
+}
+
+func primitive(value json.RawMessage) (decoded any) {
+	if kind := jsontext.Value(value).Kind(); kind == '{' || kind == '[' {
+		return value
+	}
+	_ = json.Unmarshal(value, &decoded)
+	return decoded
 }
 
 // ListTools lists all of a server's tools, as [Pages] lists tools/list with
@@ -462,7 +480,10 @@ func ParseRequest(headers http.Header, message jsonrpc.Message, expected string)
 	if version != expected {
 		return parsed, Mismatch(HeaderProtocolVersion)
 	}
-	var info mcp.Implementation
+	var info struct {
+		mcp.Implementation
+		Icons []checkedIcon `json:"icons"`
+	}
 	var capabilities map[string]json.RawMessage
 	_ = json.Unmarshal(parsed.Meta[mcp.MetaKeyClientCapabilities], &capabilities)
 	rawInfo := parsed.Meta[mcp.MetaKeyClientInfo]
@@ -481,6 +502,13 @@ func ParseRequest(headers http.Header, message jsonrpc.Message, expected string)
 	}
 	parsed.Name = name
 	return parsed, nil
+}
+
+// checkedIcon does not keep the icon, which would take 70 times its text.
+type checkedIcon struct{}
+
+func (checkedIcon) UnmarshalJSONFrom(in *jsontext.Decoder) error {
+	return jsonv2.UnmarshalDecode(in, new(mcp.Icon))
 }
 
 // SetHeaders sets the [request metadata headers] for req, looking up tools/call
@@ -527,8 +555,7 @@ func setHeaders(headers http.Header, req *jsonrpc.Request, tool func(Request) ([
 	if err != nil {
 		return err
 	}
-	type encoded struct{ name, value string }
-	var values []encoded
+	set := http.Header{HeaderMethod: {req.Method}}
 	for _, argument := range append([]headerArgument{name}, arguments...) {
 		if argument.value == nil {
 			continue
@@ -537,12 +564,9 @@ func setHeaders(headers http.Header, req *jsonrpc.Request, tool func(Request) ([
 		if !ok {
 			return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "invalid MCP header argument"}
 		}
-		values = append(values, encoded{argument.name, EncodeHeader(text)})
+		set.Set(argument.name, EncodeHeader(text))
 	}
-	headers.Set(HeaderMethod, req.Method)
-	for _, argument := range values {
-		headers.Set(argument.name, argument.value)
-	}
+	maps.Copy(headers, set)
 	return nil
 }
 

@@ -3,8 +3,11 @@
 package translate
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"runtime/debug"
 	"strings"
 
@@ -25,55 +28,79 @@ func init() {
 	}
 }
 
+var verbatim = jsonv2.JoinOptions(jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true), jsontext.PreserveRawStrings(true))
+
 // Result returns a legacy result with the fields every current result has, or
 // result itself if it already has them. A legacy result is complete and carries
 // no caching hints, so it is private to the caller and immediately stale.
 func Result(result json.RawMessage) json.RawMessage {
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(result, &fields) != nil || fields == nil || fields["resultType"] != nil {
+	var fields struct {
+		ResultType jsontext.Value `json:"resultType"`
+		CacheScope jsontext.Value `json:"cacheScope"`
+		TTLMs      jsontext.Value `json:"ttlMs"`
+		Rest       jsontext.Value `json:",embed"`
+	}
+	if jsontext.Value(result).Kind() != '{' || jsonv2.Unmarshal(result, &fields, verbatim) != nil || fields.ResultType != nil {
 		return result
 	}
-	fields["resultType"] = json.RawMessage(`"complete"`)
-	fields["cacheScope"] = json.RawMessage(`"private"`)
-	fields["ttlMs"] = json.RawMessage(`0`)
-	current, _ := json.Marshal(fields)
+	fields.ResultType, fields.CacheScope, fields.TTLMs = jsontext.Value(`"complete"`), jsontext.Value(`"private"`), jsontext.Value(`0`)
+	current, _ := jsonv2.Marshal(fields, verbatim)
 	return current
 }
 
 func StructuredOutput(result json.RawMessage) json.RawMessage {
-	fields := object(result)
-	changed := false
-	var tools []map[string]json.RawMessage
-	if json.Unmarshal(fields["tools"], &tools) == nil {
-		for _, tool := range tools {
-			if schema, ok := tool["outputSchema"]; ok && string(object(schema)["type"]) != `"object"` {
-				delete(tool, "outputSchema")
-				changed = true
-			}
-		}
-		if changed {
-			fields["tools"], _ = json.Marshal(tools)
-		}
+	var fields struct {
+		Tools             jsontext.Value `json:"tools,omitzero"`
+		Content           jsontext.Value `json:"content,omitzero"`
+		StructuredContent jsontext.Value `json:"structuredContent,omitzero"`
+		Rest              jsontext.Value `json:",embed"`
 	}
-	if content, ok := fields["structuredContent"]; ok && content[0] != '{' {
-		var blocks []json.RawMessage
-		if _ = json.Unmarshal(fields["content"], &blocks); len(blocks) == 0 && string(content) != "null" {
-			fields["content"], _ = json.Marshal([]mcp.Content{&mcp.TextContent{Text: string(content)}})
+	if jsonv2.Unmarshal(result, &fields, verbatim) != nil {
+		return result
+	}
+	tools, changed := objectOutputs(fields.Tools)
+	fields.Tools = tools
+	if content := fields.StructuredContent; content != nil && content.Kind() != '{' {
+		var blocks [1]json.RawMessage
+		if _ = json.Unmarshal(fields.Content, &blocks); blocks[0] == nil && content.Kind() != 'n' {
+			fields.Content, _ = json.Marshal([]mcp.Content{&mcp.TextContent{Text: string(content)}})
 		}
-		delete(fields, "structuredContent")
-		changed = true
+		fields.StructuredContent, changed = nil, true
 	}
 	if !changed {
 		return result
 	}
-	legacy, _ := json.Marshal(fields)
+	legacy, _ := jsonv2.Marshal(fields, verbatim)
 	return legacy
 }
 
-func object(value json.RawMessage) map[string]json.RawMessage {
-	var fields map[string]json.RawMessage
-	_ = json.Unmarshal(value, &fields)
-	return fields
+func objectOutputs(tools jsontext.Value) (_ jsontext.Value, changed bool) {
+	if tools.Kind() != '[' {
+		return tools, false
+	}
+	var kept bytes.Buffer
+	in, out := jsontext.NewDecoder(bytes.NewBuffer(tools), verbatim), jsontext.NewEncoder(&kept, verbatim)
+	list, _ := in.ReadToken()
+	_ = out.WriteToken(list)
+	for in.PeekKind() != ']' {
+		var tool struct {
+			OutputSchema jsontext.Value `json:"outputSchema,omitzero"`
+			Rest         jsontext.Value `json:",embed"`
+		}
+		if jsonv2.UnmarshalDecode(in, &tool) != nil {
+			return tools, false
+		}
+		var schema struct {
+			Type string `json:"type"`
+		}
+		_ = jsonv2.Unmarshal(tool.OutputSchema, &schema, verbatim)
+		if tool.OutputSchema != nil && schema.Type != "object" {
+			tool.OutputSchema, changed = nil, true
+		}
+		_ = jsonv2.MarshalEncode(out, tool)
+	}
+	_ = out.WriteToken(jsontext.EndArray)
+	return kept.Bytes(), changed
 }
 
 const appExtension = "io.modelcontextprotocol/ui"
@@ -92,15 +119,18 @@ func AppExtension(extensions map[string]any) map[string]any {
 // dropped: the two protocols deliver those notifications differently.
 func Capabilities(upstream *mcp.ServerCapabilities) *mcp.ServerCapabilities {
 	upstream = cmp.Or(upstream, &mcp.ServerCapabilities{})
-	caps := &mcp.ServerCapabilities{Completions: upstream.Completions, Extensions: AppExtension(upstream.Extensions)}
-	if upstream.Tools != nil {
-		caps.Tools = &mcp.ToolCapabilities{}
+	return &mcp.ServerCapabilities{
+		Completions: upstream.Completions,
+		Tools:       withoutFlags(upstream.Tools),
+		Prompts:     withoutFlags(upstream.Prompts),
+		Resources:   withoutFlags(upstream.Resources),
+		Extensions:  AppExtension(upstream.Extensions),
 	}
-	if upstream.Prompts != nil {
-		caps.Prompts = &mcp.PromptCapabilities{}
+}
+
+func withoutFlags[T any](capability *T) *T {
+	if capability == nil {
+		return nil
 	}
-	if upstream.Resources != nil {
-		caps.Resources = &mcp.ResourceCapabilities{}
-	}
-	return caps
+	return new(T)
 }

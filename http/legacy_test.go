@@ -7,10 +7,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -134,6 +136,7 @@ func TestLegacyClientsEvents(t *testing.T) {
 
 func TestLegacyClientsBoundaries(t *testing.T) {
 	call := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"}}`
+	long := strings.Repeat("x", 1<<10)
 	initialize := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}`
 	for _, tc := range []struct {
 		name, version, method, body, origin, contentType, challenge, reply, want string
@@ -143,43 +146,59 @@ func TestLegacyClientsBoundaries(t *testing.T) {
 		{name: "GET", method: "GET", status: 405},
 		{name: "ping", method: "POST", version: "2025-06-18", body: `{"jsonrpc":"2.0","id":1,"method":"ping"}`, status: 200},
 		{name: "foreign origin", method: "POST", origin: "https://other.example", status: 403},
-		{name: "too large", method: "POST", version: "2025-06-18", body: `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"pad":"` + strings.Repeat("x", 1<<10) + `"}}`, status: 413},
+		{name: "too large", method: "POST", version: "2025-06-18", body: `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"pad":"` + long + `"}}`, status: 413},
 		{name: "null params", method: "POST", version: "2025-06-18", body: `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":null}`, status: 400},
 		{name: "authorization challenge", method: "POST", version: "2025-06-18", body: call, upstream: 401, challenge: `Bearer resource_metadata="https://example.test/metadata"`, reply: `{"error":"login required"}`, want: `{"error":"login required"}`, status: 401},
 		{name: "JSON-RPC error", method: "POST", version: "2025-06-18", body: call, upstream: 200, reply: `{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"session inactive","data":{"retry":false}}}`, want: `{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"session inactive","data":{"retry":false}}}`, status: 200},
-		{name: "rewritten result", method: "POST", version: "2025-06-18", body: `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`, upstream: 200, reply: `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"list","outputSchema":{"type":"array"}}]}}`, want: `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"list"}]}}`, status: 200},
 		{name: "rewritten stream", method: "POST", version: "2025-06-18", body: `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`, upstream: 200, contentType: "text/event-stream",
-			reply: "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"list\",\"outputSchema\":{\"type\":\"array\"}}]}}\n\n", want: "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"list\"}]}}\n\n", status: 200},
+			reply: "id: 0\ndata:\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\r\n: keepalive\r\ndata: \"result\":{\"tools\":[{\"name\":\"list\",\"outputSchema\":{\"type\":\"array\"}},{\"outputSchema\":{\"type\":\"object\"}}]}}\r\n\r\n",
+			want:  "id: 0\ndata:\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"list\"},{\"outputSchema\":{\"type\":\"object\"}}]}}\n\n", status: 200},
+		{name: "output without content", method: "POST", version: "2025-06-18", body: call, upstream: 200,
+			reply: `{"jsonrpc":"2.0","id":1,"result":{"content":[],"structuredContent":["\""]}}`,
+			want:  `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"[\"\\\"\"]"}]}}`, status: 200},
+		{name: "output with content", method: "POST", version: "2025-06-18", body: call, upstream: 200,
+			reply: `{"jsonrpc":"2.0","id":1,"result":{"structuredContent":[1],"\u0063ontent":[{"type":"text","text":"one"}]}}`,
+			want:  `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"one"}]}}`, status: 200},
+		{name: "result over the limit", method: "POST", version: "2025-06-18", body: call, upstream: 200,
+			reply: `{"jsonrpc":"2.0","id":1,"result":{"structuredContent":["` + long + `"]}}`, want: `{"jsonrpc":"2.0","id":1,"result":{"structuredContent":["` + long + `"]}}`, status: 200},
+		{name: "events over the limit", method: "POST", version: "2025-06-18", body: call, upstream: 200, contentType: "text/event-stream",
+			reply: "data: " + long + "\n\ndata: " + long[7:] + "\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[],\"structuredContent\":null}}\n\n",
+			want:  "data: " + long + "\n\ndata: " + long[7:] + "\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n\n", status: 200},
+		{name: "discovery over the limit", method: "POST", body: initialize, upstream: 200,
+			reply: `{"jsonrpc":"2.0","id":1,"result":{"supportedVersions":["2026-07-28"],"capabilities":{},"instructions":"` + long + `"}}`, status: 502},
+		{name: "discovery refusal over the limit", method: "POST", body: initialize, upstream: 401, challenge: "Bearer", reply: long + long, status: 401},
 		{name: "unreadable discovery", method: "POST", body: initialize, upstream: 200, contentType: "text/event-stream", reply: "event: message\n\n", status: 502},
-		{name: "discovery split across data fields", method: "POST", body: initialize, upstream: 200, contentType: "text/event-stream",
-			reply: "event: message\ndata: {\"jsonrpc\":\"2.0\",\ndata: \"id\":1,\"result\":{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{\"tools\":{}}}}\n\n", status: 200},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", cmp.Or(tc.contentType, "application/json"))
-				w.Header().Set("WWW-Authenticate", tc.challenge)
-				w.Header().Set("Content-Length", strconv.Itoa(len(tc.reply)))
-				if status := cmp.Or(tc.upstream, http.StatusTeapot); status != http.StatusOK {
-					w.WriteHeader(status)
-				} else if tc.contentType == "text/event-stream" {
-					w.(http.Flusher).Flush()
+		for _, size := range []int{1, 1 << 12} {
+			t.Run(fmt.Sprintf("%s in pieces of %d", tc.name, size), func(t *testing.T) {
+				upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", cmp.Or(tc.contentType, "application/json"))
+					w.Header().Set("WWW-Authenticate", tc.challenge)
+					w.Header().Set("Content-Length", strconv.Itoa(len(tc.reply)))
+					if status := cmp.Or(tc.upstream, http.StatusTeapot); status != http.StatusOK {
+						w.WriteHeader(status)
+					} else if tc.contentType == "text/event-stream" {
+						w.(http.Flusher).Flush()
+					}
+					for piece := range slices.Chunk([]byte(tc.reply), size) {
+						w.Write(piece)
+					}
+				})
+				handler := mcphttp.WithLegacyClients(upstream, 1<<10, func(*http.Request, proxy.Request) (json.RawMessage, error) { return nil, nil })
+				r := httptest.NewRequest(tc.method, "https://example.test/mcp", strings.NewReader(tc.body))
+				r.Header.Set("Content-Type", "application/json")
+				r.Header.Set("Accept", "application/json, text/event-stream")
+				r.Header.Set("Mcp-Protocol-Version", tc.version)
+				r.Header.Set("Origin", tc.origin)
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, r)
+				if w.Code != tc.status || w.Header().Get("WWW-Authenticate") != tc.challenge || tc.want != "" && w.Body.String() != tc.want {
+					t.Fatalf("response = %d %v %s", w.Code, w.Header(), w.Body.String())
 				}
-				io.WriteString(w, tc.reply)
+				if length := w.Result().ContentLength; length >= 0 && length != int64(w.Body.Len()) {
+					t.Fatalf("Content-Length = %d for a body of %d bytes", length, w.Body.Len())
+				}
 			})
-			handler := mcphttp.WithLegacyClients(upstream, 1<<10, func(*http.Request, proxy.Request) (json.RawMessage, error) { return nil, nil })
-			r := httptest.NewRequest(tc.method, "https://example.test/mcp", strings.NewReader(tc.body))
-			r.Header.Set("Content-Type", "application/json")
-			r.Header.Set("Accept", "application/json, text/event-stream")
-			r.Header.Set("Mcp-Protocol-Version", tc.version)
-			r.Header.Set("Origin", tc.origin)
-			w := httptest.NewRecorder()
-			handler.ServeHTTP(w, r)
-			if w.Code != tc.status || w.Header().Get("WWW-Authenticate") != tc.challenge || tc.want != "" && w.Body.String() != tc.want {
-				t.Fatalf("response = %d %v %s", w.Code, w.Header(), w.Body.String())
-			}
-			if length := w.Result().ContentLength; length >= 0 && length != int64(w.Body.Len()) {
-				t.Fatalf("Content-Length = %d for a body of %d bytes", length, w.Body.Len())
-			}
-		})
+		}
 	}
 }
