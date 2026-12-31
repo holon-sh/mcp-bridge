@@ -332,18 +332,27 @@ func checkArguments(headers http.Header, arguments []headerArgument) error {
 	return nil
 }
 
-func primitiveMatches(value any, header string) bool {
+func formatPrimitive(value any) (string, bool) {
 	switch v := value.(type) {
 	case string:
-		return header == v
+		return v, true
 	case bool:
-		return header == strconv.FormatBool(v)
+		return strconv.FormatBool(v), true
 	case float64:
+		if v == math.Trunc(v) && math.Abs(v) <= 1<<53-1 {
+			return strconv.FormatInt(int64(v), 10), true
+		}
+	}
+	return "", false
+}
+
+func primitiveMatches(value any, header string) bool {
+	if v, ok := value.(float64); ok {
 		number, err := strconv.ParseFloat(header, 64)
 		return err == nil && v == math.Trunc(v) && math.Abs(v) <= 1<<53-1 && v == number
-	default:
-		return false
 	}
+	text, ok := formatPrimitive(value)
+	return ok && header == text
 }
 
 // headerValue returns the decoded text of the named MCP header, as
@@ -530,16 +539,21 @@ func setHeaders(headers http.Header, req *jsonrpc.Request, tool func(Request) ([
 	if err != nil {
 		return err
 	}
-	headers.Set(HeaderMethod, req.Method)
+	type encoded struct{ name, value string }
+	var values []encoded
 	for _, argument := range append([]headerArgument{name}, arguments...) {
 		if argument.value == nil {
 			continue
 		}
-		text := fmt.Sprint(argument.value)
-		if !primitiveMatches(argument.value, text) {
+		text, ok := formatPrimitive(argument.value)
+		if !ok {
 			return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "invalid MCP header argument"}
 		}
-		headers.Set(argument.name, EncodeHeader(text))
+		values = append(values, encoded{argument.name, EncodeHeader(text)})
+	}
+	headers.Set(HeaderMethod, req.Method)
+	for _, argument := range values {
+		headers.Set(argument.name, argument.value)
 	}
 	return nil
 }

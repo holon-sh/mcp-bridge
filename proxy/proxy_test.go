@@ -89,17 +89,41 @@ func TestArgumentHeadersBoundPagination(t *testing.T) {
 }
 
 func TestSetToolHeaders(t *testing.T) {
-	schema := json.RawMessage(`{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Region"},"payload":true}}`)
+	schema := json.RawMessage(`{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Region"},"orderId":{"type":"integer","x-mcp-header":"Order-Id"},"payload":true}}`)
+	callHeader := func(key, value string) http.Header {
+		h := http.Header{"Mcp-Method": {"tools/call"}, "Mcp-Name": {"echo"}}
+		if key != "" {
+			h.Set(key, value)
+		}
+		return h
+	}
 	for _, test := range []struct {
-		method, params string
-		want           http.Header
+		name, method, params string
+		want                 http.Header
+		code                 int64
 	}{
-		{"tools/call", `{"name":"echo","arguments":{"region":"eu"}}`, http.Header{"Mcp-Method": {"tools/call"}, "Mcp-Name": {"echo"}, "Mcp-Param-Region": {"eu"}}},
-		{"tools/list", `{}`, http.Header{"Mcp-Method": {"tools/list"}}},
+		{"string", "tools/call", `{"name":"echo","arguments":{"region":"eu"}}`, callHeader("Mcp-Param-Region", "eu"), 0},
+		{"list", "tools/list", `{}`, http.Header{"Mcp-Method": {"tools/list"}}, 0},
+		{"seven-digit integer", "tools/call", `{"name":"echo","arguments":{"orderId":1234567}}`, callHeader("Mcp-Param-Order-Id", "1234567"), 0},
+		{"scientific integer", "tools/call", `{"name":"echo","arguments":{"orderId":1e6}}`, callHeader("Mcp-Param-Order-Id", "1000000"), 0},
+		{"max safe integer", "tools/call", `{"name":"echo","arguments":{"orderId":9007199254740991}}`, callHeader("Mcp-Param-Order-Id", "9007199254740991"), 0},
+		{"min safe integer", "tools/call", `{"name":"echo","arguments":{"orderId":-9007199254740991}}`, callHeader("Mcp-Param-Order-Id", "-9007199254740991"), 0},
+		{"negative zero", "tools/call", `{"name":"echo","arguments":{"orderId":-0}}`, callHeader("Mcp-Param-Order-Id", "0"), 0},
+		{"null integer", "tools/call", `{"name":"echo","arguments":{"orderId":null}}`, callHeader("", ""), 0},
+		{"fractional", "tools/call", `{"name":"echo","arguments":{"orderId":1.5}}`, nil, jsonrpc.CodeInvalidParams},
+		{"above safe max", "tools/call", `{"name":"echo","arguments":{"orderId":9007199254740992}}`, nil, jsonrpc.CodeInvalidParams},
+		{"non-primitive", "tools/call", `{"name":"echo","arguments":{"orderId":[1]}}`, nil, jsonrpc.CodeInvalidParams},
 	} {
-		t.Run(test.method, func(t *testing.T) {
+		t.Run(test.name, func(t *testing.T) {
 			headers := http.Header{}
 			err := proxy.SetToolHeaders(headers, &jsonrpc.Request{Method: test.method, Params: json.RawMessage(test.params)}, schema)
+			var wire *jsonrpc.Error
+			if test.code != 0 {
+				if !errors.As(err, &wire) || wire.Code != test.code || len(headers) != 0 {
+					t.Fatalf("err = %v, headers = %v; want code %d and empty headers", err, headers, test.code)
+				}
+				return
+			}
 			if err != nil || !reflect.DeepEqual(headers, test.want) {
 				t.Fatalf("headers = %v, %v; want %v", headers, err, test.want)
 			}
