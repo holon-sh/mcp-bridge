@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -173,15 +174,16 @@ func (w *legacyResults) WriteHeader(status int) {
 	w.ResponseWriter.WriteHeader(status)
 }
 
+var blankLine = regexp.MustCompile(`(^|\n)\r?\n$`)
+
 func (w *legacyResults) Write(data []byte) (int, error) {
 	w.Header().Del("Content-Length")
 	events := remote.IsEventStream(w.Header())
 	for line := range bytes.Lines(data) {
 		var err error
-		if last := len(line) - 1; len(w.body)+len(line) > w.limit {
-			err = w.pass(w.body, line[:last])
-			w.body = append(w.body, line[last])
-		} else if w.body = append(w.body, line...); events && (bytes.HasSuffix(w.body, []byte("\n\n")) || bytes.HasSuffix(w.body, []byte("\n\r\n"))) {
+		if len(w.body)+len(line) > w.limit {
+			err = w.pass(w.body, line)
+		} else if w.body = append(w.body, line...); events && blankLine.Match(w.body[max(0, len(w.body)-3):]) {
 			err = w.pass(w.legacy())
 		}
 		if err != nil {

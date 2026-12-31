@@ -26,9 +26,9 @@ import (
 //
 // It reads next's tools with each request's headers and _meta, and keeps them
 // for as long as every page of next's tools/list is public and has a ttlMs.
-// A request body larger than maxMessageBytes is rejected, and so is a larger page
-// of next's tools or answer to call. Wrap the result with [WithLegacyClients] to
-// serve 2025 clients too.
+// A request body larger than maxMessageBytes is rejected, and so is an answer to
+// call or a page of next's tools that is larger with its notifications. Wrap the
+// result with [WithLegacyClients] to serve 2025 clients too.
 func WithSearch(next http.Handler, maxMessageBytes int64) http.Handler {
 	s := &search{next: next, maxMessageBytes: maxMessageBytes}
 	own := mcp.NewStreamableHTTPHandler(s.server, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, MaxRequestBodyBytes: maxMessageBytes})
