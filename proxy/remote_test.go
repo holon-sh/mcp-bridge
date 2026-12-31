@@ -246,7 +246,8 @@ func canonical(t *testing.T, text string) string {
 }
 
 func TestLegacyServerAnswers(t *testing.T) {
-	long := `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"` + strings.Repeat("x", 1<<10) + `"}]}}`
+	long := `{"jsonrpc":"2.0","id":1,"result":{"content":[]`
+	long += strings.Repeat(" ", 1<<10+1-len(long+"}}")) + "}}"
 	const discovery = `{"jsonrpc":"2.0","id":1,"result":{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"legacy","version":"1"}},"resultType":"complete","cacheScope":"private","ttlMs":0}}`
 	for _, tc := range []struct {
 		name   string
@@ -446,9 +447,14 @@ func TestLegacyHTTPRejections(t *testing.T) {
 
 func TestMessagesStayUndecoded(t *testing.T) {
 	const size = 1 << 16
-	many := "[{}" + strings.Repeat(",{}", size/len(",{}")) + "]"
-	one := `[{"":"` + strings.Repeat("x", size) + `"}]`
-	relay := func(answer, params string) {
+	members := `{"":0`
+	for i := 0; len(members) < size; i++ {
+		members += fmt.Sprintf(`,"%d":0`, i)
+	}
+	type values struct{ list, object string }
+	many := values{"[{}" + strings.Repeat(",{}", size/len(",{}")) + "]", members + "}"}
+	one := values{`[{"":"` + strings.Repeat("x", size) + `"}]`, `{"":"` + strings.Repeat("x", size) + `"}`}
+	relay := func(answer, params string) error {
 		transport := proxy.NewRemoteTransport(remote.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 			sent, _ := io.ReadAll(r.Body)
 			message, _ := jsonrpc.DecodeMessage(sent)
@@ -463,41 +469,57 @@ func TestMessagesStayUndecoded(t *testing.T) {
 		}), 1<<20)
 		r, _ := http.NewRequest("POST", "https://example.com", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo",`+params+`}}`))
 		r.Header = http.Header{"Mcp-Protocol-Version": {proxy.CurrentVersion}, "Mcp-Method": {"tools/call"}, "Mcp-Name": {"echo"}}
-		if response, err := transport.RoundTrip(r); err == nil {
-			response.Body.Close()
+		response, err := transport.RoundTrip(r)
+		if err == nil {
+			err = response.Body.Close()
 		}
+		return err
 	}
-	serve := func(method, answer string) {
+	serve := func(method, answer string) error {
 		next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, answer) })
 		r := httptest.NewRequest("POST", "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"`+method+`","params":{"name":"echo"}}`))
 		r.Header.Set("Content-Type", "application/json")
-		mcphttp.WithLegacyClients(next, 1<<20, func(*http.Request, proxy.Request) (json.RawMessage, error) { return nil, nil }).ServeHTTP(httptest.NewRecorder(), r)
+		r.Header.Set("Accept", "application/json, text/event-stream")
+		w := httptest.NewRecorder()
+		mcphttp.WithLegacyClients(next, 1<<20, func(*http.Request, proxy.Request) (json.RawMessage, error) { return nil, nil }).ServeHTTP(w, r)
+		if w.Body.Len() < size {
+			return errors.New(w.Body.String())
+		}
+		return nil
 	}
 	const answer, meta = `{"jsonrpc":"2.0","id":$ID,"result":{"protocolVersion":"2025-06-18"}}`, `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}`
-	for name, handle := range map[string]func(value string){
-		"result of a 2025 server": func(value string) {
-			relay(`{"jsonrpc":"2.0","id":$ID,"result":{"protocolVersion":"2025-06-18","serverInfo":{"icons":`+value+`},"content":`+value+`}}`, meta+"}")
+	for name, handle := range map[string]func(values) error{
+		"result of a 2025 server": func(v values) error {
+			return relay(`{"jsonrpc":"2.0","id":$ID,"result":{"protocolVersion":"2025-06-18","serverInfo":{"icons":`+v.list+`},"content":`+v.list+`,"structuredContent":`+v.object+`}}`, meta+"}")
 		},
-		"ID from a server": func(value string) { relay(`{"jsonrpc":"2.0","result":{},"id":`+value+`}`, meta+"}") },
-		"metadata of a request": func(value string) {
-			relay(answer, meta+`,"trace":`+value+`,"io.modelcontextprotocol/clientInfo":{"name":"c","version":"1","icons":`+value+`}}`)
+		"ID from a server": func(v values) error {
+			if relay(`{"jsonrpc":"2.0","result":{},"id":`+v.list+`}`, meta+"}") == nil {
+				return errors.New("accepted the ID")
+			}
+			return nil
 		},
-		"arguments of a request": func(value string) {
-			_ = proxy.SetToolHeaders(http.Header{}, &jsonrpc.Request{Method: "tools/call", Params: json.RawMessage(`{"name":"echo","arguments":{"a":` + value + `}}`)}, json.RawMessage(`{"properties":{"b":{"x-mcp-header":"B"}}}`))
+		"metadata of a request": func(v values) error {
+			return relay(answer, meta+`,"trace":`+v.object+`,"io.modelcontextprotocol/clientInfo":{"name":"c","version":"1","icons":`+v.list+`}}`)
 		},
-		"result for a 2025 client": func(value string) {
-			serve("tools/call", `{"jsonrpc":"2.0","id":1,"result":{"content":`+value+`,"structuredContent":`+value+`}}`)
+		"arguments of a request": func(v values) error {
+			return proxy.SetToolHeaders(http.Header{}, &jsonrpc.Request{Method: "tools/call", Params: json.RawMessage(`{"name":"echo","arguments":` + v.object + `}`)}, json.RawMessage(`{"properties":{"b":{"x-mcp-header":"B"}}}`))
 		},
-		"discovery for a 2025 client": func(value string) {
-			serve("initialize", `{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"experimental":{"a":`+value+`}},"_meta":{"io.modelcontextprotocol/serverInfo":{"icons":`+value+`}}}}`)
+		"result for a 2025 client": func(v values) error {
+			return serve("tools/call", `{"jsonrpc":"2.0","id":1,"result":{"content":`+v.list+`,"structuredContent":[],"_meta":`+v.object+`}}`)
+		},
+		"discovery for a 2025 client": func(v values) error {
+			return serve("initialize", `{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"experimental":{"a":`+v.list+`}},"_meta":{"io.modelcontextprotocol/serverInfo":{"icons":`+v.list+`}}}}`)
 		},
 	} {
-		allocated := func(value string) uint64 {
+		allocated := func(v values) uint64 {
 			var before, after runtime.MemStats
-			handle(value)
+			_ = handle(v)
 			runtime.ReadMemStats(&before)
-			handle(value)
+			err := handle(v)
 			runtime.ReadMemStats(&after)
+			if err != nil {
+				t.Errorf("%s: %v", name, err)
+			}
 			return after.TotalAlloc - before.TotalAlloc
 		}
 		if got, want := allocated(many), allocated(one); got > 2*want {

@@ -44,7 +44,7 @@ func TestParseRequest(t *testing.T) {
 		{name: "unsupported version header", headers: http.Header{"Mcp-Protocol-Version": {"2099-01-01"}}, header: true, code: mcp.CodeUnsupportedProtocolVersion},
 		{name: "metadata version", params: `{` + meta(`"io.modelcontextprotocol/protocolVersion":"2025-11-25"`, info, capabilities) + `}`, code: mcp.CodeHeaderMismatch},
 		{name: "client name", params: `{` + meta(version, `"io.modelcontextprotocol/clientInfo":{"version":"1"}`, capabilities) + `}`, code: jsonrpc.CodeInvalidParams},
-		{name: "malformed client info", params: `{` + meta(version, `"io.modelcontextprotocol/clientInfo":{"name":"client","version":"1","icons":1}`, capabilities) + `}`, code: jsonrpc.CodeInvalidParams},
+		{name: "malformed client info", params: `{` + meta(version, `"io.modelcontextprotocol/clientInfo":{"name":"client","version":"1","icons":[{"src":5}]}`, capabilities) + `}`, code: jsonrpc.CodeInvalidParams},
 		{name: "client version", params: `{` + meta(version, `"io.modelcontextprotocol/clientInfo":{"name":"client"}`, capabilities) + `}`, code: jsonrpc.CodeInvalidParams},
 		{name: "client capabilities", params: `{` + meta(version, info) + `}`, code: jsonrpc.CodeInvalidParams},
 		{name: "duplicate method", headers: http.Header{"Mcp-Method": {"tools/list", "tools/list"}}, header: true, code: mcp.CodeHeaderMismatch},

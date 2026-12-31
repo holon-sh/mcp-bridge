@@ -74,10 +74,10 @@ func (t legacyFallback) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	originalBody := response.Body
 	var read bytes.Buffer
-	answer := io.LimitReader(originalBody, int64(t.maxMessageBytes)+1)
+	answer := io.LimitReader(originalBody, int64(t.maxMessageBytes))
 	var reply *jsonrpc.Response
 	if stream {
-		reply = remote.Reply(response.Header, io.TeeReader(answer, &read), t.maxMessageBytes+1)
+		reply = remote.Reply(response.Header, io.TeeReader(answer, &read), t.maxMessageBytes)
 	} else if _, err := read.ReadFrom(answer); err != nil {
 		_ = originalBody.Close()
 		return nil, err
@@ -137,18 +137,19 @@ func (t legacyFallback) legacy(r *http.Request, request Request) (*http.Response
 	s.Header.Set("Content-Type", "application/json")
 	s.Header.Set("Accept", "application/json, text/event-stream")
 	reply, err := s.relay(request)
-	if ended := r.Context().Err(); ended != nil {
+	ended := r.Context().Err()
+	if ended != nil {
 		go s.end(request.Message.ID)
-		return nil, ended
+	} else {
+		s.end(request.Message.ID)
 	}
-	s.end(request.Message.ID)
 	if refused, ok := errors.AsType[refusal](err); ok {
 		refused.Header.Del("Set-Cookie")
 		refused.Header.Del(headerSession)
 		refused.Request = r
 		return refused.Response, nil
 	}
-	if err != nil {
+	if err = cmp.Or(ended, err); err != nil {
 		return nil, err
 	}
 	body, _ := jsonrpc.EncodeMessage(reply)
@@ -277,14 +278,15 @@ func (s legacySession) send(ctx context.Context, method string, message jsonrpc.
 }
 
 func (s legacySession) tell(ctx context.Context, method string, message jsonrpc.Message) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	if answer, err := s.send(ctx, method, message); err == nil {
 		_ = answer.Body.Close()
 	}
 }
 
 func (s legacySession) end(id jsonrpc.ID) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.Context()), 5*time.Second)
-	defer cancel()
+	ctx := context.WithoutCancel(s.Context())
 	if s.Context().Err() != nil && s.Header.Get(HeaderProtocolVersion) != "" {
 		params, _ := json.Marshal(&mcp.CancelledParams{RequestID: id.Raw()})
 		s.tell(ctx, http.MethodPost, &jsonrpc.Request{Method: "notifications/cancelled", Params: params})

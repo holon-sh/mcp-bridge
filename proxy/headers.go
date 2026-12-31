@@ -1,10 +1,12 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"iter"
@@ -73,8 +75,17 @@ func schemaArguments(inputSchema, rawArguments json.RawMessage) ([]headerArgumen
 	var headers []headerArgument
 	var collect func(map[string]headerProperty, json.RawMessage)
 	collect = func(properties map[string]headerProperty, object json.RawMessage) {
-		var arguments map[string]json.RawMessage
-		_ = json.Unmarshal(object, &arguments)
+		arguments := map[string]json.RawMessage{}
+		in := jsontext.NewDecoder(bytes.NewBuffer(object), json.DefaultOptionsV1())
+		for begin, _ := in.ReadToken(); begin.Kind() == '{' && in.PeekKind() == '"'; {
+			token, _ := in.ReadToken()
+			name := token.String()
+			value, _ := in.ReadValue()
+			if _, declared := properties[name]; declared {
+				end := int(in.InputOffset())
+				arguments[name] = object[end-len(value) : end]
+			}
+		}
 		for name, property := range properties {
 			if property.Header != "" {
 				headers = append(headers, headerArgument{paramPrefix + property.Header, primitive(arguments[name])})
@@ -471,7 +482,7 @@ func ParseRequest(headers http.Header, message jsonrpc.Message, expected string)
 	}
 	var info struct {
 		mcp.Implementation
-		Icons []struct{} `json:"icons"` // An icon would take 70 times its text.
+		Icons []checkedIcon `json:"icons"`
 	}
 	var capabilities map[string]json.RawMessage
 	_ = json.Unmarshal(parsed.Meta[mcp.MetaKeyClientCapabilities], &capabilities)
@@ -491,6 +502,13 @@ func ParseRequest(headers http.Header, message jsonrpc.Message, expected string)
 	}
 	parsed.Name = name
 	return parsed, nil
+}
+
+// checkedIcon does not keep the icon, which would take 70 times its text.
+type checkedIcon struct{}
+
+func (checkedIcon) UnmarshalJSONFrom(in *jsontext.Decoder) error {
+	return jsonv2.UnmarshalDecode(in, new(mcp.Icon))
 }
 
 // SetHeaders sets the [request metadata headers] for req, looking up tools/call

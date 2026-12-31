@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -170,10 +171,10 @@ func (s *search) call(r *http.Request, request *mcp.CallToolRequest, input callI
 }
 
 func (s *search) send(request *http.Request) (json.RawMessage, error) {
-	response, reply := record(s.next, request, s.maxMessageBytes)
+	response, reply := record(s.next, request, int(s.maxMessageBytes))
 	switch {
 	case reply == nil:
-		return nil, errors.New(request.Header.Get(proxy.HeaderMethod) + " answered HTTP " + http.StatusText(response.Code))
+		return nil, fmt.Errorf("%s answered HTTP %d without a response of up to %d bytes", request.Header.Get(proxy.HeaderMethod), response.Code, s.maxMessageBytes)
 	case reply.Error != nil:
 		return nil, reply.Error
 	}

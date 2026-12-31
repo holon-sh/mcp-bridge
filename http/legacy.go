@@ -84,7 +84,7 @@ var legacyHTTPVersions = []string{"2025-11-25", "2025-06-18", "2025-03-26"}
 
 func initializeLegacy(w http.ResponseWriter, r *http.Request, next, lifecycle http.Handler, maxMessageBytes int64, request *jsonrpc.Request) {
 	params, _ := json.Marshal(&mcp.DiscoverParams{Meta: clientMeta()})
-	discovery, reply := record(next, currentRequest(r, &jsonrpc.Request{ID: request.ID, Method: proxy.MethodDiscover, Params: params}), maxMessageBytes)
+	discovery, reply := record(next, currentRequest(r, &jsonrpc.Request{ID: request.ID, Method: proxy.MethodDiscover, Params: params}), int(maxMessageBytes))
 	if discovery.Code != http.StatusOK || reply != nil && reply.Error != nil {
 		copyResponse(w, discovery)
 		return
@@ -108,7 +108,7 @@ func initializeLegacy(w http.ResponseWriter, r *http.Request, next, lifecycle ht
 		WriteError(w, 502, request.ID, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "invalid server/discover result"})
 		return
 	}
-	response, reply := record(lifecycle, r, maxMessageBytes)
+	response, reply := record(lifecycle, r, math.MaxInt)
 	if reply != nil && reply.Error == nil {
 		capabilities := &discovered.Capabilities.ServerCapabilities
 		*capabilities = *translate.Capabilities(capabilities)
@@ -178,8 +178,9 @@ func (w *legacyResults) Write(data []byte) (int, error) {
 	events := remote.IsEventStream(w.Header())
 	for line := range bytes.Lines(data) {
 		var err error
-		if len(w.body)+len(line) > w.limit {
-			err = w.pass(w.body, line)
+		if last := len(line) - 1; len(w.body)+len(line) > w.limit {
+			err = w.pass(w.body, line[:last])
+			w.body = append(w.body, line[last])
 		} else if w.body = append(w.body, line...); events && (bytes.HasSuffix(w.body, []byte("\n\n")) || bytes.HasSuffix(w.body, []byte("\n\r\n"))) {
 			err = w.pass(w.legacy())
 		}
@@ -238,9 +239,9 @@ func currentRequest(r *http.Request, request *jsonrpc.Request) *http.Request {
 	return r
 }
 
-func record(next http.Handler, r *http.Request, limit int64) (*httptest.ResponseRecorder, *jsonrpc.Response) {
+func record(next http.Handler, r *http.Request, limit int) (*httptest.ResponseRecorder, *jsonrpc.Response) {
 	answer := httptest.NewRecorder()
-	next.ServeHTTP(&recorder{answer, int(limit)}, r)
+	next.ServeHTTP(&recorder{answer, limit}, r)
 	if answer.Code != http.StatusOK {
 		return answer, nil
 	}
@@ -252,9 +253,25 @@ type recorder struct {
 	limit int
 }
 
+func (r *recorder) fits(size int) bool {
+	if r.Body.Len()+size <= r.limit {
+		return true
+	}
+	r.Body.Reset()
+	r.limit = 0
+	return false
+}
+
 func (r *recorder) Write(data []byte) (int, error) {
-	_, _ = r.ResponseRecorder.Write(data[:min(len(data), r.limit-r.Body.Len())])
+	if r.fits(len(data)) {
+		_, _ = r.ResponseRecorder.Write(data)
+	}
 	return len(data), nil
 }
 
-func (r *recorder) WriteString(data string) (int, error) { return r.Write([]byte(data)) }
+func (r *recorder) WriteString(data string) (int, error) {
+	if r.fits(len(data)) {
+		_, _ = r.ResponseRecorder.WriteString(data)
+	}
+	return len(data), nil
+}

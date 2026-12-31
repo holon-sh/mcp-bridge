@@ -7,10 +7,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -164,36 +166,39 @@ func TestLegacyClientsBoundaries(t *testing.T) {
 			want:  "data: {\"method\":\"" + long + "\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n\n", status: 200},
 		{name: "discovery over the limit", method: "POST", body: initialize, upstream: 200,
 			reply: `{"jsonrpc":"2.0","id":1,"result":{"supportedVersions":["2026-07-28"],"capabilities":{},"instructions":"` + long + `"}}`, status: 502},
+		{name: "discovery refusal over the limit", method: "POST", body: initialize, upstream: 401, challenge: "Bearer", reply: long + long, status: 401},
 		{name: "unreadable discovery", method: "POST", body: initialize, upstream: 200, contentType: "text/event-stream", reply: "event: message\n\n", status: 502},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", cmp.Or(tc.contentType, "application/json"))
-				w.Header().Set("WWW-Authenticate", tc.challenge)
-				w.Header().Set("Content-Length", strconv.Itoa(len(tc.reply)))
-				if status := cmp.Or(tc.upstream, http.StatusTeapot); status != http.StatusOK {
-					w.WriteHeader(status)
-				} else if tc.contentType == "text/event-stream" {
-					w.(http.Flusher).Flush()
+		for _, size := range []int{1, 1 << 12} {
+			t.Run(fmt.Sprintf("%s in pieces of %d", tc.name, size), func(t *testing.T) {
+				upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", cmp.Or(tc.contentType, "application/json"))
+					w.Header().Set("WWW-Authenticate", tc.challenge)
+					w.Header().Set("Content-Length", strconv.Itoa(len(tc.reply)))
+					if status := cmp.Or(tc.upstream, http.StatusTeapot); status != http.StatusOK {
+						w.WriteHeader(status)
+					} else if tc.contentType == "text/event-stream" {
+						w.(http.Flusher).Flush()
+					}
+					for piece := range slices.Chunk([]byte(tc.reply), size) {
+						w.Write(piece)
+					}
+				})
+				handler := mcphttp.WithLegacyClients(upstream, 1<<10, func(*http.Request, proxy.Request) (json.RawMessage, error) { return nil, nil })
+				r := httptest.NewRequest(tc.method, "https://example.test/mcp", strings.NewReader(tc.body))
+				r.Header.Set("Content-Type", "application/json")
+				r.Header.Set("Accept", "application/json, text/event-stream")
+				r.Header.Set("Mcp-Protocol-Version", tc.version)
+				r.Header.Set("Origin", tc.origin)
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, r)
+				if w.Code != tc.status || w.Header().Get("WWW-Authenticate") != tc.challenge || tc.want != "" && w.Body.String() != tc.want {
+					t.Fatalf("response = %d %v %s", w.Code, w.Header(), w.Body.String())
 				}
-				for i := range len(tc.reply) {
-					io.WriteString(w, tc.reply[i:i+1])
+				if length := w.Result().ContentLength; length >= 0 && length != int64(w.Body.Len()) {
+					t.Fatalf("Content-Length = %d for a body of %d bytes", length, w.Body.Len())
 				}
 			})
-			handler := mcphttp.WithLegacyClients(upstream, 1<<10, func(*http.Request, proxy.Request) (json.RawMessage, error) { return nil, nil })
-			r := httptest.NewRequest(tc.method, "https://example.test/mcp", strings.NewReader(tc.body))
-			r.Header.Set("Content-Type", "application/json")
-			r.Header.Set("Accept", "application/json, text/event-stream")
-			r.Header.Set("Mcp-Protocol-Version", tc.version)
-			r.Header.Set("Origin", tc.origin)
-			w := httptest.NewRecorder()
-			handler.ServeHTTP(w, r)
-			if w.Code != tc.status || w.Header().Get("WWW-Authenticate") != tc.challenge || tc.want != "" && w.Body.String() != tc.want {
-				t.Fatalf("response = %d %v %s", w.Code, w.Header(), w.Body.String())
-			}
-			if length := w.Result().ContentLength; length >= 0 && length != int64(w.Body.Len()) {
-				t.Fatalf("Content-Length = %d for a body of %d bytes", length, w.Body.Len())
-			}
-		})
+		}
 	}
 }
