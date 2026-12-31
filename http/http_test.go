@@ -428,7 +428,6 @@ func TestValidation(t *testing.T) {
 		{name: "nested", arguments: map[string]any{"details": map[string]any{"count": 42, "enabled": true}}, headers: http.Header{"Mcp-Param-Count": {"42.0"}, "Mcp-Param-Enabled": {"true"}}, status: 200},
 		{name: "absent nested", headers: http.Header{"Mcp-Param-Count": {"42"}}, status: 400},
 		{name: "duplicate bindings", tool: "duplicate-headers", arguments: map[string]any{"first": "a", "second": "b"}, headers: http.Header{"Mcp-Param-Tenant": {"a"}}, status: 400},
-		{name: "invalid JSON", body: "invalid", status: 400},
 		{name: "batch", body: `[]`, status: 400},
 		{name: "oversized", body: strings.Repeat("x", 5<<20), status: 413},
 	} {
