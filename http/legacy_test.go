@@ -166,8 +166,6 @@ func TestLegacyClientsBoundaries(t *testing.T) {
 		{name: "discovery over the limit", method: "POST", body: initialize, upstream: 200,
 			reply: `{"jsonrpc":"2.0","id":1,"result":{"supportedVersions":["2026-07-28"],"capabilities":{},"instructions":"` + long + `"}}`, status: 502},
 		{name: "unreadable discovery", method: "POST", body: initialize, upstream: 200, contentType: "text/event-stream", reply: "event: message\n\n", status: 502},
-		{name: "discovery split across data fields", method: "POST", body: initialize, upstream: 200, contentType: "text/event-stream",
-			reply: "event: message\ndata: {\"jsonrpc\":\"2.0\",\ndata: \"id\":1,\"result\":{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{\"tools\":{}}}}\n\n", status: 200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

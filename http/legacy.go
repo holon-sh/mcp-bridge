@@ -161,9 +161,7 @@ func forwardLegacy(w http.ResponseWriter, r *http.Request, next http.Handler, to
 	}
 }
 
-// legacyResults writes the messages of up to limit bytes in an answer for a 2025
-// client, and what is larger as it is. What follows the start of such a message
-// is no message by itself, so it is written as it is too.
+// legacyResults keeps at most limit bytes. The rest of a larger message cannot be a message, so it stays as it is.
 type legacyResults struct {
 	http.ResponseWriter
 	limit int
@@ -192,14 +190,12 @@ func (w *legacyResults) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-// pass writes text, which holds what body did.
 func (w *legacyResults) pass(text ...[]byte) error {
 	_, err := (*net.Buffers)(&text).WriteTo(w.ResponseWriter)
 	w.body = w.body[:0]
 	return err
 }
 
-// legacy returns body with a response in it translated.
 func (w *legacyResults) legacy() []byte {
 	reply := remote.Reply(w.Header(), bytes.NewReader(w.body), math.MaxInt)
 	if reply == nil {
@@ -242,8 +238,6 @@ func currentRequest(r *http.Request, request *jsonrpc.Request) *http.Request {
 	return r
 }
 
-// record returns the first limit bytes of next's answer to r, and the response
-// in them.
 func record(next http.Handler, r *http.Request, limit int64) (*httptest.ResponseRecorder, *jsonrpc.Response) {
 	answer := httptest.NewRecorder()
 	next.ServeHTTP(&recorder{answer, int(limit)}, r)

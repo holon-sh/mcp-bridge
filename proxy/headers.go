@@ -86,8 +86,6 @@ func schemaArguments(inputSchema, rawArguments json.RawMessage) ([]headerArgumen
 	return headers, nil
 }
 
-// primitive decodes a string, number, boolean or null, and returns any other
-// value as it is.
 func primitive(value json.RawMessage) (decoded any) {
 	if kind := jsontext.Value(value).Kind(); kind == '{' || kind == '[' {
 		return value
@@ -473,7 +471,7 @@ func ParseRequest(headers http.Header, message jsonrpc.Message, expected string)
 	}
 	var info struct {
 		mcp.Implementation
-		Icons []struct{} `json:"icons"` // checked, not kept: an icon takes 70 times its text
+		Icons []struct{} `json:"icons"` // An icon would take 70 times its text.
 	}
 	var capabilities map[string]json.RawMessage
 	_ = json.Unmarshal(parsed.Meta[mcp.MetaKeyClientCapabilities], &capabilities)
@@ -539,8 +537,7 @@ func setHeaders(headers http.Header, req *jsonrpc.Request, tool func(Request) ([
 	if err != nil {
 		return err
 	}
-	type encoded struct{ name, value string }
-	var values []encoded
+	set := http.Header{HeaderMethod: {req.Method}}
 	for _, argument := range append([]headerArgument{name}, arguments...) {
 		if argument.value == nil {
 			continue
@@ -549,12 +546,9 @@ func setHeaders(headers http.Header, req *jsonrpc.Request, tool func(Request) ([
 		if !ok {
 			return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "invalid MCP header argument"}
 		}
-		values = append(values, encoded{argument.name, EncodeHeader(text)})
+		set.Set(argument.name, EncodeHeader(text))
 	}
-	headers.Set(HeaderMethod, req.Method)
-	for _, argument := range values {
-		headers.Set(argument.name, argument.value)
-	}
+	maps.Copy(headers, set)
 	return nil
 }
 

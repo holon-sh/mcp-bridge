@@ -28,7 +28,6 @@ func init() {
 	}
 }
 
-// verbatim reads and writes the text of values that stay undecoded as it is.
 var verbatim = jsonv2.JoinOptions(jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true), jsontext.PreserveRawStrings(true))
 
 // Result returns a legacy result with the fields every current result has, or
@@ -49,9 +48,6 @@ func Result(result json.RawMessage) json.RawMessage {
 	return current
 }
 
-// StructuredOutput returns a tools/list or tools/call result without the
-// structured output that a legacy client cannot read, which is any but an object.
-// A call's becomes text if the result has no other content.
 func StructuredOutput(result json.RawMessage) json.RawMessage {
 	var fields struct {
 		Tools             jsontext.Value `json:"tools,omitzero"`
@@ -78,7 +74,6 @@ func StructuredOutput(result json.RawMessage) json.RawMessage {
 	return legacy
 }
 
-// objectOutputs drops the output schemas in tools that are not of objects.
 func objectOutputs(tools jsontext.Value) (_ jsontext.Value, changed bool) {
 	if tools.Kind() != '[' {
 		return tools, false

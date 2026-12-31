@@ -60,8 +60,6 @@ func Events(r io.Reader, maxBytes int) iter.Seq2[jsonrpc.Message, error] {
 	}
 }
 
-// Messages yields the JSON-RPC messages in the body of an HTTP answer with
-// header: those of its [Events], or its one message of at most maxBytes.
 func Messages(header http.Header, body io.Reader, maxBytes int) iter.Seq2[jsonrpc.Message, error] {
 	if IsEventStream(header) {
 		return Events(body, maxBytes)
@@ -76,7 +74,6 @@ func Messages(header http.Header, body io.Reader, maxBytes int) iter.Seq2[jsonrp
 	}
 }
 
-// Reply is the first JSON-RPC response of the [Messages].
 func Reply(header http.Header, body io.Reader, maxBytes int) *jsonrpc.Response {
 	for message := range Messages(header, body, maxBytes) {
 		if reply, ok := message.(*jsonrpc.Response); ok {
@@ -91,8 +88,7 @@ func IsEventStream(header http.Header) bool {
 	return media == "text/event-stream"
 }
 
-// DecodeMessage decodes a message as [jsonrpc.DecodeMessage] does, which would
-// decode any value as the ID and take up to 80 times its size.
+// DecodeMessage refuses an ID that go-sdk would decode into up to 80 times its size.
 func DecodeMessage(data []byte) (jsonrpc.Message, error) {
 	var message struct {
 		ID scalar `json:"id"`

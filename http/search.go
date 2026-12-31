@@ -144,7 +144,6 @@ func (s *search) server(r *http.Request) *mcp.Server {
 	return server
 }
 
-// rawResult is a result that stays undecoded.
 type rawResult struct {
 	mcp.ResultBase
 	json.RawMessage

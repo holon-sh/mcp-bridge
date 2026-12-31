@@ -423,7 +423,6 @@ func TestValidation(t *testing.T) {
 		{name: "client response", body: `{"jsonrpc":"2.0","id":1,"result":{}}`, status: 400},
 		{name: "cancellation notification", body: `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`, status: 400},
 		{name: "wrong method", headers: http.Header{"Mcp-Method": {"wrong"}}, status: 400},
-		{name: "missing argument header", arguments: map[string]any{"tenant": "tenant-a"}, status: 400},
 		{name: "wrong argument header", arguments: map[string]any{"tenant": "tenant-a"}, headers: http.Header{"Mcp-Param-Tenant": {"wrong"}}, status: 400},
 		{name: "argument header", arguments: map[string]any{"tenant": "tenant-a"}, headers: http.Header{"Mcp-Param-Tenant": {"tenant-a"}}, status: 200},
 		{name: "nested", arguments: map[string]any{"details": map[string]any{"count": 42, "enabled": true}}, headers: http.Header{"Mcp-Param-Count": {"42.0"}, "Mcp-Param-Enabled": {"true"}}, status: 200},

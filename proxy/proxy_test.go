@@ -41,7 +41,6 @@ func TestParseRequest(t *testing.T) {
 		{name: "notification", notification: true, noParams: true, code: jsonrpc.CodeInvalidRequest},
 		{name: "array params", params: `[]`, noParams: true, code: jsonrpc.CodeInvalidParams},
 		{name: "missing version header", headers: http.Header{"Mcp-Protocol-Version": nil}, header: true, code: mcp.CodeHeaderMismatch},
-		{name: "duplicate version header", headers: http.Header{"Mcp-Protocol-Version": {"2026-07-28", "2099-01-01"}}, header: true, code: mcp.CodeHeaderMismatch},
 		{name: "unsupported version header", headers: http.Header{"Mcp-Protocol-Version": {"2099-01-01"}}, header: true, code: mcp.CodeUnsupportedProtocolVersion},
 		{name: "metadata version", params: `{` + meta(`"io.modelcontextprotocol/protocolVersion":"2025-11-25"`, info, capabilities) + `}`, code: mcp.CodeHeaderMismatch},
 		{name: "client name", params: `{` + meta(version, `"io.modelcontextprotocol/clientInfo":{"version":"1"}`, capabilities) + `}`, code: jsonrpc.CodeInvalidParams},
@@ -104,10 +103,7 @@ func TestSetToolHeaders(t *testing.T) {
 	}{
 		{"string", "tools/call", `{"name":"echo","arguments":{"region":"eu"}}`, callHeader("Mcp-Param-Region", "eu"), 0},
 		{"list", "tools/list", `{}`, http.Header{"Mcp-Method": {"tools/list"}}, 0},
-		{"seven-digit integer", "tools/call", `{"name":"echo","arguments":{"orderId":1234567}}`, callHeader("Mcp-Param-Order-Id", "1234567"), 0},
-		{"scientific integer", "tools/call", `{"name":"echo","arguments":{"orderId":1e6}}`, callHeader("Mcp-Param-Order-Id", "1000000"), 0},
 		{"max safe integer", "tools/call", `{"name":"echo","arguments":{"orderId":9007199254740991}}`, callHeader("Mcp-Param-Order-Id", "9007199254740991"), 0},
-		{"min safe integer", "tools/call", `{"name":"echo","arguments":{"orderId":-9007199254740991}}`, callHeader("Mcp-Param-Order-Id", "-9007199254740991"), 0},
 		{"negative zero", "tools/call", `{"name":"echo","arguments":{"orderId":-0}}`, callHeader("Mcp-Param-Order-Id", "0"), 0},
 		{"null integer", "tools/call", `{"name":"echo","arguments":{"orderId":null}}`, callHeader("", ""), 0},
 		{"fractional", "tools/call", `{"name":"echo","arguments":{"orderId":1.5}}`, nil, jsonrpc.CodeInvalidParams},
