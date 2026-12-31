@@ -256,7 +256,7 @@ func (s legacySession) ask(request *jsonrpc.Request) (*jsonrpc.Response, error) 
 				reply.Result, reply.Error = nil, &jsonrpc.Error{Code: jsonrpc.CodeMethodNotFound, Message: "unsupported method: " + message.Method}
 			}
 			if message.IsCall() {
-				s.tell(http.MethodPost, reply)
+				s.tell(s.Context(), http.MethodPost, reply)
 			}
 		}
 	}
@@ -276,20 +276,20 @@ func (s legacySession) send(ctx context.Context, method string, message jsonrpc.
 	return s.base.RoundTrip(r)
 }
 
-func (s legacySession) tell(method string, message jsonrpc.Message) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.Context()), 5*time.Second)
-	defer cancel()
+func (s legacySession) tell(ctx context.Context, method string, message jsonrpc.Message) {
 	if answer, err := s.send(ctx, method, message); err == nil {
 		_ = answer.Body.Close()
 	}
 }
 
 func (s legacySession) end(id jsonrpc.ID) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.Context()), 5*time.Second)
+	defer cancel()
 	if s.Context().Err() != nil && s.Header.Get(HeaderProtocolVersion) != "" {
 		params, _ := json.Marshal(&mcp.CancelledParams{RequestID: id.Raw()})
-		s.tell(http.MethodPost, &jsonrpc.Request{Method: "notifications/cancelled", Params: params})
+		s.tell(ctx, http.MethodPost, &jsonrpc.Request{Method: "notifications/cancelled", Params: params})
 	}
 	if s.Header.Get(headerSession) != "" {
-		s.tell(http.MethodDelete, nil)
+		s.tell(ctx, http.MethodDelete, nil)
 	}
 }
